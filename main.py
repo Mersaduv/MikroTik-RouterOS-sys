@@ -574,10 +574,11 @@ class SetSpeedRequest(BaseModel):
 
 class BanRequest(BaseModel):
     connection: MikroTikConnection
-    ip_address: Optional[str] = Field(None, description="IP address برای ban (یکی از ip یا mac باید باشد)")
-    mac_address: Optional[str] = Field(None, description="MAC address برای ban (یکی از ip یا mac باید باشد)")
+    ip_address: str = Field(..., description="IP address برای ban (اجباری)")
+    mac_address: Optional[str] = Field(None, description="MAC address برای ban (اختیاری)")
     reason: Optional[str] = Field(None, description="دلیل ban")
-    duration: Optional[int] = Field(None, description="مدت زمان ban به ثانیه (None = دائمی)")
+    duration_minutes: Optional[int] = Field(None, description="مدت زمان ban به دقیقه (اختیاری - اگر None باشد و permanent=False، ban دائمی است)")
+    permanent: bool = Field(False, description="Ban همیشگی (اگر True باشد، duration_minutes نادیده گرفته می‌شود)")
 
 
 class UnbanRequest(BaseModel):
@@ -2287,110 +2288,206 @@ async def get_client_speed(request: GetSpeedRequest):
 @app.post("/api/clients/ban", tags=["Clients"])
 async def ban_client(request: BanRequest):
     """
-    Ban کردن کاربر (مسدود کردن دسترسی)
-    می‌تواند بر اساس IP یا MAC address باشد
+    Ban کردن کاربر بر اساس IP address
+    
+    - ip_address: اجباری - IP address کاربر
+    - mac_address: اختیاری - MAC address (اگر نیاز باشد)
+    - duration_minutes: مدت زمان ban به دقیقه (اختیاری)
+    - permanent: اگر True باشد، ban همیشگی است (duration_minutes نادیده گرفته می‌شود)
+    
+    مثال استفاده:
+    {
+        "connection": {...},
+        "ip_address": "192.168.88.100",
+        "duration_minutes": 60,  // ban به مدت 60 دقیقه
+        "permanent": false
+    }
+    
+    یا برای ban همیشگی:
+    {
+        "connection": {...},
+        "ip_address": "192.168.88.100",
+        "permanent": true
+    }
     """
     try:
         with get_connection(request.connection) as conn:
-            if not request.ip_address and not request.mac_address:
-                raise ValueError("باید IP address یا MAC address را وارد کنید")
+            ip = request.ip_address.strip()
+            
+            # بررسی فرمت IP
+            import ipaddress
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"فرمت IP {ip} معتبر نیست")
             
             comment = request.reason or "Banned via API"
             
-            # Ban بر اساس IP
-            if request.ip_address:
-                ip = request.ip_address
-                # بررسی اینکه آیا قبلاً ban شده
+            # پیدا کردن MAC address از IP (برای مسدود کردن اتصال وای‌فای)
+            mac_address_from_ip = None
+            if not request.mac_address:
                 try:
+                    # جستجو در DHCP leases
                     if LIBROUTEROS_AVAILABLE:
-                        filters = list(conn('/ip/firewall/filter/print'))
+                        dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
                     else:
-                        resource = conn.get_resource('/ip/firewall/filter')
-                        filters = resource.get()
+                        resource = conn.get_resource('/ip/dhcp-server/lease')
+                        dhcp_leases = resource.get()
                     
-                    for f in filters:
-                        if (f.get('chain') == 'input' and 
-                            f.get('src-address') == ip and 
-                            f.get('action') == 'drop'):
-                            return {
-                                "status": "info",
-                                "message": f"IP {ip} قبلاً ban شده است",
-                                "ip": ip
-                            }
+                    for lease in dhcp_leases:
+                        if lease.get('address') == ip:
+                            mac_address_from_ip = lease.get('mac-address')
+                            break
+                    
+                    # اگر در DHCP پیدا نشد، در ARP table جستجو کن
+                    if not mac_address_from_ip:
+                        if LIBROUTEROS_AVAILABLE:
+                            arp_entries = list(conn('/ip/arp/print'))
+                        else:
+                            resource = conn.get_resource('/ip/arp')
+                            arp_entries = resource.get()
+                        
+                        for arp in arp_entries:
+                            if arp.get('address') == ip:
+                                mac_address_from_ip = arp.get('mac-address')
+                                break
                 except:
                     pass
-                
-                # اضافه کردن firewall rule
-                rule_params = {
-                    'chain': 'input',
-                    'src-address': ip,
-                    'action': 'drop',
-                    'comment': comment
-                }
-                
-                if request.duration:
-                    # اگر duration مشخص شده، time را اضافه می‌کنیم
-                    rule_params['time'] = f"00:00:00-23:59:59,{request.duration}s"
-                
-                if LIBROUTEROS_AVAILABLE:
-                    conn('/ip/firewall/filter/add', **rule_params)
-                else:
-                    resource = conn.get_resource('/ip/firewall/filter')
-                    resource.add(**rule_params)
-                
-                return {
-                    "status": "success",
-                    "message": f"IP {ip} ban شد",
-                    "ip": ip,
-                    "duration": request.duration
-                }
             
-            # Ban بر اساس MAC
-            if request.mac_address:
-                mac = request.mac_address
-                # بررسی اینکه آیا قبلاً ban شده
-                try:
-                    if LIBROUTEROS_AVAILABLE:
-                        filters = list(conn('/ip/firewall/filter/print'))
-                    else:
-                        resource = conn.get_resource('/ip/firewall/filter')
-                        filters = resource.get()
-                    
-                    for f in filters:
-                        if (f.get('chain') == 'input' and 
-                            f.get('src-mac-address') == mac and 
-                            f.get('action') == 'drop'):
-                            return {
-                                "status": "info",
-                                "message": f"MAC {mac} قبلاً ban شده است",
-                                "mac": mac
-                            }
-                except:
-                    pass
-                
-                # اضافه کردن firewall rule
-                rule_params = {
-                    'chain': 'input',
-                    'src-mac-address': mac,
-                    'action': 'drop',
-                    'comment': comment
-                }
-                
-                if request.duration:
-                    rule_params['time'] = f"00:00:00-23:59:59,{request.duration}s"
-                
+            # استفاده از MAC address (از request یا از IP)
+            mac_to_use = request.mac_address or mac_address_from_ip
+            
+            # بررسی اینکه آیا قبلاً ban شده
+            try:
                 if LIBROUTEROS_AVAILABLE:
-                    conn('/ip/firewall/filter/add', **rule_params)
+                    filters = list(conn('/ip/firewall/filter/print'))
                 else:
                     resource = conn.get_resource('/ip/firewall/filter')
-                    resource.add(**rule_params)
+                    filters = resource.get()
                 
-                return {
-                    "status": "success",
-                    "message": f"MAC {mac} ban شد",
-                    "mac": mac,
-                    "duration": request.duration
+                for f in filters:
+                    if (f.get('chain') == 'input' and 
+                        f.get('src-address') == ip and 
+                        f.get('action') == 'drop'):
+                        return {
+                            "status": "info",
+                            "message": f"IP {ip} قبلاً ban شده است",
+                            "ip": ip,
+                            "already_banned": True
+                        }
+            except:
+                pass
+            
+            # محاسبه duration (تبدیل دقیقه به ثانیه)
+            duration_seconds = None
+            if not request.permanent:
+                if request.duration_minutes is not None:
+                    if request.duration_minutes <= 0:
+                        raise HTTPException(status_code=400, detail="duration_minutes باید بیشتر از 0 باشد")
+                    duration_seconds = request.duration_minutes * 60
+            # اگر permanent=True باشد، duration_seconds = None (ban دائمی)
+            
+            # اضافه کردن firewall rule (برای مسدود کردن ترافیک)
+            rule_params = {
+                'chain': 'input',
+                'src-address': ip,
+                'action': 'drop',
+                'comment': comment
+            }
+            
+            # اگر MAC address داریم، به firewall rule اضافه کن
+            if mac_to_use:
+                rule_params['src-mac-address'] = mac_to_use
+            
+            # اجرای دستور add (با iterate کردن generator)
+            rule_id = None
+            if LIBROUTEROS_AVAILABLE:
+                result_gen = conn('/ip/firewall/filter/add', **rule_params)
+                result = list(result_gen)  # iterate کردن generator
+                # گرفتن ID rule ایجاد شده
+                if result and len(result) > 0:
+                    if isinstance(result[0], dict):
+                        rule_id = result[0].get('.id')
+            else:
+                resource = conn.get_resource('/ip/firewall/filter')
+                result = resource.add(**rule_params)
+                if isinstance(result, dict):
+                    rule_id = result.get('.id')
+            
+            # اگر ban موقت است، scheduler برای حذف خودکار rule ایجاد کن
+            scheduler_id = None
+            unban_time_str = None
+            if duration_seconds is not None and rule_id:
+                import datetime
+                # محاسبه زمان حذف rule
+                now = datetime.datetime.now()
+                unban_time = now + datetime.timedelta(seconds=duration_seconds)
+                unban_time_str = unban_time.strftime("%Y-%m-%d %H:%M:%S")
+                
+                # ایجاد scheduler برای حذف rule
+                scheduler_name = f"unban-{ip.replace('.', '-')}"
+                scheduler_comment = f"Auto-unban for {ip} after {request.duration_minutes} minutes"
+                
+                # فرمت زمان برای scheduler: HH:MM:SS
+                time_str = unban_time.strftime("%H:%M:%S")
+                # فرمت تاریخ برای scheduler: MMM/DD/YYYY (مثلاً jan/15/2024)
+                month_names = {
+                    1: 'jan', 2: 'feb', 3: 'mar', 4: 'apr', 5: 'may', 6: 'jun',
+                    7: 'jul', 8: 'aug', 9: 'sep', 10: 'oct', 11: 'nov', 12: 'dec'
                 }
+                month_abbr = month_names[unban_time.month]
+                date_str = f"{month_abbr}/{unban_time.day}/{unban_time.year}"
+                
+                # ایجاد scheduler
+                scheduler_params = {
+                    'name': scheduler_name,
+                    'start-time': time_str,
+                    'start-date': date_str,
+                    'on-event': f'/ip/firewall/filter/remove .id={rule_id}',
+                    'comment': scheduler_comment
+                }
+                
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        scheduler_gen = conn('/system/scheduler/add', **scheduler_params)
+                        scheduler_result = list(scheduler_gen)  # iterate کردن generator
+                        if scheduler_result and len(scheduler_result) > 0:
+                            if isinstance(scheduler_result[0], dict):
+                                scheduler_id = scheduler_result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/system/scheduler')
+                        scheduler_result = resource.add(**scheduler_params)
+                        if isinstance(scheduler_result, dict):
+                            scheduler_id = scheduler_result.get('.id')
+                except Exception as scheduler_error:
+                    # اگر scheduler ایجاد نشد، فقط warning بده اما rule را نگه دار
+                    # rule ایجاد شده است، فقط scheduler ایجاد نشد
+                    # در این حالت، کاربر باید دستی unban کند
+                    pass
+            
+            # پیام مناسب
+            if request.permanent:
+                duration_msg = "همیشگی"
+            elif duration_seconds:
+                duration_msg = f"{request.duration_minutes} دقیقه"
+            else:
+                duration_msg = "همیشگی (بدون مدت زمان مشخص)"
+            
+            return {
+                "status": "success",
+                "message": f"IP {ip} ban شد ({duration_msg})",
+                "ip": ip,
+                "mac_address": request.mac_address if request.mac_address else None,
+                "duration_minutes": request.duration_minutes if not request.permanent else None,
+                "duration_seconds": duration_seconds,
+                "permanent": request.permanent,
+                "unban_time": unban_time_str if unban_time_str else None,
+                "scheduler_id": scheduler_id if scheduler_id else None,
+                "reason": comment,
+                "note": "برای ban موقت، rule بعد از مدت زمان مشخص به صورت خودکار حذف می‌شود (اگر scheduler ایجاد شده باشد)" if duration_seconds else None
+            }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
 
