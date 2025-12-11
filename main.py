@@ -563,7 +563,8 @@ class AddQueueRequest(BaseModel):
 
 class SetSpeedRequest(BaseModel):
     connection: MikroTikConnection
-    ip_address: str = Field(..., description="IP address کاربر")
+    ip_address: str = Field(..., description="IP address کاربر (اجباری)")
+    mac_address: Optional[str] = Field(None, description="MAC address کاربر (اختیاری - برای اطمینان بیشتر)")
     # روش 1: استفاده از فیلدهای عددی (مگابیت بر ثانیه) - توصیه می‌شود
     download_mbps: Optional[float] = Field(None, description="سرعت دانلود به مگابیت بر ثانیه (مثال: 5.5 برای 5.5 Mbps)")
     upload_mbps: Optional[float] = Field(None, description="سرعت آپلود به مگابیت بر ثانیه (مثال: 1.5 برای 1.5 Mbps)")
@@ -1037,6 +1038,29 @@ async def get_system_identity(connection: MikroTikConnection):
             return {
                 "status": "success",
                 "identity": result[0] if result else None
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+@app.post("/api/wireless/access-list", tags=["Wireless"])
+async def get_wireless_access_list(connection: MikroTikConnection):
+    """
+    دریافت لیست Wireless Access List
+    برای بررسی MAC address های block شده
+    """
+    try:
+        with get_connection(connection) as conn:
+            if LIBROUTEROS_AVAILABLE:
+                access_list = list(conn('/interface/wireless/access-list/print'))
+            else:
+                resource = conn.get_resource('/interface/wireless/access-list')
+                access_list = resource.get()
+            
+            return {
+                "status": "success",
+                "count": len(access_list),
+                "access_list": access_list
             }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
@@ -2351,6 +2375,24 @@ async def ban_client(request: BanRequest):
                             if arp.get('address') == ip:
                                 mac_address_from_ip = arp.get('mac-address')
                                 break
+                    
+                    # اگر در DHCP و ARP پیدا نشد، در Wireless Registration Table جستجو کن
+                    if not mac_address_from_ip:
+                        try:
+                            if LIBROUTEROS_AVAILABLE:
+                                wireless_clients = list(conn('/interface/wireless/registration-table/print'))
+                            else:
+                                resource = conn.get_resource('/interface/wireless/registration-table')
+                                wireless_clients = resource.get()
+                            
+                            # جستجو در wireless clients برای پیدا کردن IP
+                            # در wireless registration table معمولاً IP مستقیم نیست،
+                            # اما می‌توانیم از ARP table استفاده کنیم که MAC را به IP map می‌کند
+                            # یا از DHCP leases استفاده کنیم
+                            # اما اگر IP را داریم، باید از ARP یا DHCP استفاده کنیم
+                            # پس این بخش را برای حالتی که IP را داریم ولی MAC نداریم نگه می‌داریم
+                        except:
+                            pass
                 except:
                     pass
             
@@ -2366,7 +2408,8 @@ async def ban_client(request: BanRequest):
                     filters = resource.get()
                 
                 for f in filters:
-                    if (f.get('chain') == 'input' and 
+                    # بررسی در هر دو chain (input و forward)
+                    if ((f.get('chain') == 'input' or f.get('chain') == 'forward') and 
                         f.get('src-address') == ip and 
                         f.get('action') == 'drop'):
                         return {
@@ -2387,37 +2430,109 @@ async def ban_client(request: BanRequest):
                     duration_seconds = request.duration_minutes * 60
             # اگر permanent=True باشد، duration_seconds = None (ban دائمی)
             
-            # اضافه کردن firewall rule (برای مسدود کردن ترافیک)
-            rule_params = {
+            # اضافه کردن firewall rules (برای مسدود کردن ترافیک)
+            # Rule 1: مسدود کردن ترافیک ورودی به روتر (input) - بر اساس IP
+            rule_params_input = {
                 'chain': 'input',
                 'src-address': ip,
                 'action': 'drop',
-                'comment': comment
+                'comment': f"{comment} - Input"
             }
             
-            # اگر MAC address داریم، به firewall rule اضافه کن
-            if mac_to_use:
-                rule_params['src-mac-address'] = mac_to_use
+            # Rule 2: مسدود کردن ترافیک forward (خروجی به اینترنت) - بر اساس IP
+            rule_params_forward = {
+                'chain': 'forward',
+                'src-address': ip,
+                'action': 'drop',
+                'comment': f"{comment} - Forward"
+            }
             
-            # اجرای دستور add (با iterate کردن generator)
-            rule_id = None
-            if LIBROUTEROS_AVAILABLE:
-                result_gen = conn('/ip/firewall/filter/add', **rule_params)
-                result = list(result_gen)  # iterate کردن generator
-                # گرفتن ID rule ایجاد شده
-                if result and len(result) > 0:
-                    if isinstance(result[0], dict):
-                        rule_id = result[0].get('.id')
-            else:
-                resource = conn.get_resource('/ip/firewall/filter')
-                result = resource.add(**rule_params)
-                if isinstance(result, dict):
-                    rule_id = result.get('.id')
+            # Rule 3: مسدود کردن ترافیک forward بر اساس MAC (روش 4 - بهترین برای Wi-Fi)
+            # این rule حتی اگر IP تغییر کند هم کار می‌کند
+            rule_params_forward_mac = None
+            if mac_to_use:
+                rule_params_input['src-mac-address'] = mac_to_use
+                rule_params_forward['src-mac-address'] = mac_to_use
+                # Rule جداگانه فقط بر اساس MAC (بدون IP)
+                rule_params_forward_mac = {
+                    'chain': 'forward',
+                    'src-mac-address': mac_to_use,
+                    'action': 'drop',
+                    'comment': f"{comment} - Forward MAC Only"
+                }
+            
+            # اجرای دستور add برای input chain
+            rule_id_input = None
+            input_created = False
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    result_gen = conn('/ip/firewall/filter/add', **rule_params_input)
+                    result = list(result_gen)  # iterate کردن generator
+                    input_created = True
+                    if result and len(result) > 0:
+                        if isinstance(result[0], dict):
+                            rule_id_input = result[0].get('.id')
+                else:
+                    resource = conn.get_resource('/ip/firewall/filter')
+                    result = resource.add(**rule_params_input)
+                    input_created = True
+                    if isinstance(result, dict):
+                        rule_id_input = result.get('.id')
+            except Exception as e:
+                # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
+                pass
+            
+            # اجرای دستور add برای forward chain
+            rule_id_forward = None
+            forward_created = False
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    result_gen = conn('/ip/firewall/filter/add', **rule_params_forward)
+                    result = list(result_gen)  # iterate کردن generator
+                    forward_created = True
+                    if result and len(result) > 0:
+                        if isinstance(result[0], dict):
+                            rule_id_forward = result[0].get('.id')
+                else:
+                    resource = conn.get_resource('/ip/firewall/filter')
+                    result = resource.add(**rule_params_forward)
+                    forward_created = True
+                    if isinstance(result, dict):
+                        rule_id_forward = result.get('.id')
+            except Exception as e:
+                # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
+                pass
+            
+            # اجرای دستور add برای forward chain (فقط MAC - روش 4)
+            rule_id_forward_mac = None
+            forward_mac_created = False
+            if rule_params_forward_mac:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        result_gen = conn('/ip/firewall/filter/add', **rule_params_forward_mac)
+                        result = list(result_gen)  # iterate کردن generator
+                        forward_mac_created = True
+                        if result and len(result) > 0:
+                            if isinstance(result[0], dict):
+                                rule_id_forward_mac = result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/ip/firewall/filter')
+                        result = resource.add(**rule_params_forward_mac)
+                        forward_mac_created = True
+                        if isinstance(result, dict):
+                            rule_id_forward_mac = result.get('.id')
+                except Exception as e:
+                    # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
+                    pass
+            
+            # استفاده از rule_id برای scheduler (از forward chain)
+            rule_id = rule_id_forward or rule_id_forward_mac or rule_id_input
             
             # اگر ban موقت است، scheduler برای حذف خودکار rule ایجاد کن
             scheduler_id = None
             unban_time_str = None
-            if duration_seconds is not None and rule_id:
+            # اگر rule_id نداریم، از IP برای پیدا کردن rule استفاده می‌کنیم
+            if duration_seconds is not None:
                 import datetime
                 # محاسبه زمان حذف rule
                 now = datetime.datetime.now()
@@ -2438,12 +2553,18 @@ async def ban_client(request: BanRequest):
                 month_abbr = month_names[unban_time.month]
                 date_str = f"{month_abbr}/{unban_time.day}/{unban_time.year}"
                 
-                # ایجاد scheduler
+                # ایجاد scheduler - اگر rule_id داریم از آن استفاده می‌کنیم، وگرنه از IP
+                if rule_id:
+                    on_event = f'/ip/firewall/filter/remove .id={rule_id}'
+                else:
+                    # اگر rule_id نداریم، از IP برای پیدا کردن و حذف rule استفاده می‌کنیم
+                    on_event = f'/ip/firewall/filter/remove [find src-address={ip} action=drop]'
+                
                 scheduler_params = {
                     'name': scheduler_name,
                     'start-time': time_str,
                     'start-date': date_str,
-                    'on-event': f'/ip/firewall/filter/remove .id={rule_id}',
+                    'on-event': on_event,
                     'comment': scheduler_comment
                 }
                 
@@ -2463,9 +2584,17 @@ async def ban_client(request: BanRequest):
                     # اگر scheduler ایجاد نشد، فقط warning بده اما rule را نگه دار
                     # rule ایجاد شده است، فقط scheduler ایجاد نشد
                     # در این حالت، کاربر باید دستی unban کند
+                    print(f"Error creating scheduler: {scheduler_error}")
+                    print(f"Scheduler params: {scheduler_params}")
                     pass
             
-            # پیام مناسب
+            # تعریف متغیرها در ابتدا (قبل از استفاده)
+            dhcp_blocked = False
+            wireless_blocked = False
+            wireless_error = None
+            registration_blocked = False
+            
+            # پیام مناسب و خلاصه وضعیت
             if request.permanent:
                 duration_msg = "همیشگی"
             elif duration_seconds:
@@ -2473,18 +2602,519 @@ async def ban_client(request: BanRequest):
             else:
                 duration_msg = "همیشگی (بدون مدت زمان مشخص)"
             
+            # محاسبه زمان unban برای نمایش
+            unban_time_display = None
+            if duration_seconds and not request.permanent:
+                import datetime
+                now = datetime.datetime.now()
+                unban_datetime = now + datetime.timedelta(seconds=duration_seconds)
+                unban_time_display = unban_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            
+            # خلاصه وضعیت ban (بعداً با مقادیر واقعی به‌روزرسانی می‌شود)
+            ban_methods = []
+            if input_created:
+                ban_methods.append("Firewall Input Chain")
+            if forward_created:
+                ban_methods.append("Firewall Forward Chain")
+            if forward_mac_created:
+                ban_methods.append("Firewall Forward MAC Chain (مستقل از IP)")
+            # dhcp_blocked و wireless_blocked بعداً به‌روزرسانی می‌شوند
+            
+            ban_summary = "، ".join(ban_methods) if ban_methods else "فقط Firewall Rules"
+            
+            # پیام موفقیت واضح‌تر
+            success_message = f"IP {ip} با موفقیت ban شد ({duration_msg})"
+            if mac_to_use:
+                success_message += f" - MAC: {mac_to_use}"
+            if ban_methods:
+                success_message += f" - روش‌های اعمال شده: {ban_summary}"
+            
+            # مسدود کردن اتصال وای‌فای با استفاده از Wireless Access List
+            # (wireless_blocked و wireless_error قبلاً تعریف شده‌اند)
+            if mac_to_use:
+                try:
+                    # پیدا کردن wireless interfaces
+                    if LIBROUTEROS_AVAILABLE:
+                        wireless_interfaces = list(conn('/interface/wireless/print'))
+                    else:
+                        resource = conn.get_resource('/interface/wireless')
+                        wireless_interfaces = resource.get()
+                    
+                    if not wireless_interfaces or len(wireless_interfaces) == 0:
+                        wireless_error = "هیچ wireless interface یافت نشد"
+                    else:
+                        # برای هر wireless interface، MAC را در access list block کن
+                        for wlan in wireless_interfaces:
+                            wlan_name = wlan.get('name', '')
+                            if wlan_name:
+                                try:
+                                    # بررسی اینکه آیا MAC قبلاً در access list block شده
+                                    if LIBROUTEROS_AVAILABLE:
+                                        access_list = list(conn('/interface/wireless/access-list/print'))
+                                    else:
+                                        resource = conn.get_resource('/interface/wireless/access-list')
+                                        access_list = resource.get()
+                                    
+                                    # بررسی وجود MAC در access list
+                                    mac_exists = False
+                                    for acl in access_list:
+                                        acl_mac = acl.get('mac-address', '')
+                                        acl_interface = acl.get('interface', '')
+                                        # بررسی MAC (با یا بدون interface)
+                                        if acl_mac == mac_to_use:
+                                            mac_exists = True
+                                            # اگر interface مشخص نشده یا interface مطابقت دارد
+                                            if not acl_interface or acl_interface == wlan_name:
+                                                # اگر قبلاً block نشده، آن را block کن
+                                                if acl.get('action') != 'reject' and acl.get('action') != 'deny':
+                                                    try:
+                                                        acl_id = acl.get('.id', acl.get('id'))
+                                                        if LIBROUTEROS_AVAILABLE:
+                                                            acl_gen = conn('/interface/wireless/access-list/set', **{'.id': acl_id, 'action': 'reject'})
+                                                            list(acl_gen)
+                                                        else:
+                                                            resource = conn.get_resource('/interface/wireless/access-list')
+                                                            resource.set(id=acl_id, action='reject')
+                                                        wireless_blocked = True
+                                                    except Exception as set_error:
+                                                        wireless_error = f"خطا در set access list: {str(set_error)}"
+                                                else:
+                                                    wireless_blocked = True
+                                                break
+                                    
+                                    # اگر MAC در access list نیست، اضافه کن
+                                    if not mac_exists:
+                                        try:
+                                            # پارامترهای صحیح برای wireless access list در MikroTik
+                                            # فقط mac-address و action نیاز است (بدون interface)
+                                            # action می‌تواند 'allow', 'deny', 'reject' باشد
+                                            # ابتدا با 'deny' امتحان می‌کنیم
+                                            acl_params_deny = {
+                                                'mac-address': mac_to_use,
+                                                'action': 'deny'
+                                            }
+                                            try:
+                                                if LIBROUTEROS_AVAILABLE:
+                                                    acl_gen = conn('/interface/wireless/access-list/add', **acl_params_deny)
+                                                    list(acl_gen)  # iterate کردن generator
+                                                else:
+                                                    resource = conn.get_resource('/interface/wireless/access-list')
+                                                    resource.add(**acl_params_deny)
+                                                wireless_blocked = True
+                                            except Exception as deny_error:
+                                                # اگر deny کار نکرد، reject را امتحان کن
+                                                try:
+                                                    acl_params_reject = {
+                                                        'mac-address': mac_to_use,
+                                                        'action': 'reject'
+                                                    }
+                                                    if LIBROUTEROS_AVAILABLE:
+                                                        acl_gen = conn('/interface/wireless/access-list/add', **acl_params_reject)
+                                                        list(acl_gen)
+                                                    else:
+                                                        resource = conn.get_resource('/interface/wireless/access-list')
+                                                        resource.add(**acl_params_reject)
+                                                    wireless_blocked = True
+                                                except Exception as reject_error:
+                                                    wireless_error = f"خطا در اضافه کردن access list: deny={str(deny_error)}, reject={str(reject_error)}"
+                                        except Exception as acl_error:
+                                            wireless_error = f"خطا در اضافه کردن access list: {str(acl_error)}"
+                                except Exception as acl_print_error:
+                                    wireless_error = f"خطا در خواندن access list: {str(acl_print_error)}"
+                except Exception as wlan_error:
+                    wireless_error = f"خطا در پیدا کردن wireless interface: {str(wlan_error)}"
+            
+            # روش 3: Block از DHCP Lease (Set Block Access)
+            dhcp_blocked = False
+            if mac_to_use:
+                try:
+                    # پیدا کردن DHCP lease بر اساس MAC
+                    if LIBROUTEROS_AVAILABLE:
+                        dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
+                    else:
+                        resource = conn.get_resource('/ip/dhcp-server/lease')
+                        dhcp_leases = resource.get()
+                    
+                    for lease in dhcp_leases:
+                        lease_mac = lease.get('mac-address', '')
+                        if lease_mac and lease_mac.upper() == mac_to_use.upper():
+                            # Block کردن DHCP lease
+                            lease_id = lease.get('.id', lease.get('id'))
+                            try:
+                                if LIBROUTEROS_AVAILABLE:
+                                    # استفاده از set برای block کردن
+                                    set_gen = conn('/ip/dhcp-server/lease/set', **{'.id': lease_id, 'block-access': 'yes'})
+                                    list(set_gen)
+                                else:
+                                    resource = conn.get_resource('/ip/dhcp-server/lease')
+                                    resource.set(id=lease_id, block_access='yes')
+                                dhcp_blocked = True
+                            except Exception as dhcp_error:
+                                pass
+                            break
+                except:
+                    pass
+            
+            # قطع اتصال فعلی وای‌فای (disconnect کردن client) - روش 1
+            # و اضافه کردن به Access List از Registration
+            registration_blocked = False
+            if mac_to_use:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        wireless_clients = list(conn('/interface/wireless/registration-table/print'))
+                    else:
+                        resource = conn.get_resource('/interface/wireless/registration-table')
+                        wireless_clients = resource.get()
+                    
+                    for client in wireless_clients:
+                        client_mac = client.get('mac-address', '')
+                        if client_mac and client_mac.upper() == mac_to_use.upper():
+                            # روش 1: Add to Access List از Registration
+                            # این کار را با اضافه کردن به access list انجام می‌دهیم
+                            # و سپس disconnect می‌کنیم
+                            try:
+                                # ابتدا به access list اضافه کن (اگر قبلاً اضافه نشده)
+                                if not wireless_blocked:
+                                    # اضافه کردن به access list با action=deny (به جای reject)
+                                    # در MikroTik، action باید 'deny' باشد نه 'reject'
+                                    acl_params = {
+                                        'mac-address': mac_to_use,
+                                        'action': 'deny'
+                                    }
+                                    try:
+                                        if LIBROUTEROS_AVAILABLE:
+                                            acl_gen = conn('/interface/wireless/access-list/add', **acl_params)
+                                            list(acl_gen)
+                                        else:
+                                            resource = conn.get_resource('/interface/wireless/access-list')
+                                            resource.add(**acl_params)
+                                        registration_blocked = True
+                                        wireless_blocked = True
+                                    except Exception as reg_error:
+                                        # اگر deny کار نکرد، reject را امتحان کن
+                                        try:
+                                            acl_params['action'] = 'reject'
+                                            if LIBROUTEROS_AVAILABLE:
+                                                acl_gen = conn('/interface/wireless/access-list/add', **acl_params)
+                                                list(acl_gen)
+                                            else:
+                                                resource = conn.get_resource('/interface/wireless/access-list')
+                                                resource.add(**acl_params)
+                                            registration_blocked = True
+                                            wireless_blocked = True
+                                        except:
+                                            pass
+                                
+                                # سپس disconnect کن
+                                client_id = client.get('.id', client.get('id'))
+                                try:
+                                    if LIBROUTEROS_AVAILABLE:
+                                        remove_gen = conn('/interface/wireless/registration-table/remove', **{'.id': client_id})
+                                        list(remove_gen)
+                                    else:
+                                        resource = conn.get_resource('/interface/wireless/registration-table')
+                                        resource.remove(id=client_id)
+                                except:
+                                    pass
+                            except:
+                                pass
+                            break
+                except:
+                    pass
+            
+            # محاسبه زمان unban برای نمایش واضح‌تر
+            unban_time_display = None
+            if duration_seconds and not request.permanent:
+                import datetime
+                now = datetime.datetime.now()
+                unban_datetime = now + datetime.timedelta(seconds=duration_seconds)
+                unban_time_display = unban_datetime.strftime("%Y-%m-%d %H:%M:%S")
+            
+            # خلاصه روش‌های ban اعمال شده
+            ban_methods = []
+            if input_created:
+                ban_methods.append("Firewall Input Chain")
+            if forward_created:
+                ban_methods.append("Firewall Forward Chain")
+            if forward_mac_created:
+                ban_methods.append("Firewall Forward MAC Chain")
+            if dhcp_blocked:
+                ban_methods.append("DHCP Block Access")
+            if wireless_blocked or registration_blocked:
+                ban_methods.append("Wireless Access List")
+            
+            ban_summary = "، ".join(ban_methods) if ban_methods else "Firewall Rules"
+            
+            # پیام موفقیت واضح‌تر
+            success_message = f"✅ IP {ip} با موفقیت ban شد ({duration_msg})"
+            if mac_to_use:
+                success_message += f" - MAC: {mac_to_use}"
+            if ban_methods:
+                success_message += f"\n📋 روش‌های اعمال شده: {ban_summary}"
+            if unban_time_display:
+                success_message += f"\n⏰ زمان unban خودکار: {unban_time_display}"
+            
             return {
                 "status": "success",
-                "message": f"IP {ip} ban شد ({duration_msg})",
+                "message": success_message,
                 "ip": ip,
-                "mac_address": request.mac_address if request.mac_address else None,
-                "duration_minutes": request.duration_minutes if not request.permanent else None,
-                "duration_seconds": duration_seconds,
-                "permanent": request.permanent,
-                "unban_time": unban_time_str if unban_time_str else None,
-                "scheduler_id": scheduler_id if scheduler_id else None,
+                "mac_address": mac_to_use if mac_to_use else None,
+                "mac_found_from_ip": mac_address_from_ip is not None,
+                "duration": {
+                    "minutes": request.duration_minutes if not request.permanent else None,
+                    "seconds": duration_seconds,
+                    "permanent": request.permanent,
+                    "unban_time": unban_time_display if unban_time_display else None
+                },
+                "scheduler": {
+                    "created": scheduler_id is not None,
+                    "id": scheduler_id if scheduler_id else None,
+                    "auto_unban": scheduler_id is not None and duration_seconds is not None
+                },
+                "ban_methods": {
+                    "summary": ban_summary,
+                    "methods": ban_methods,
+                    "firewall": {
+                        "input_chain": input_created,
+                        "forward_chain": forward_created,
+                        "forward_mac_chain": forward_mac_created,
+                        "input_rule_id": rule_id_input,
+                        "forward_rule_id": rule_id_forward,
+                        "forward_mac_rule_id": rule_id_forward_mac
+                    },
+                    "dhcp_blocked": dhcp_blocked,
+                    "wireless_blocked": wireless_blocked or registration_blocked,
+                    "wireless_error": wireless_error if wireless_error else None,
+                    "registration_blocked": registration_blocked
+                },
                 "reason": comment,
-                "note": "برای ban موقت، rule بعد از مدت زمان مشخص به صورت خودکار حذف می‌شود (اگر scheduler ایجاد شده باشد)" if duration_seconds else None
+                "note": f"برای ban موقت، rule بعد از {request.duration_minutes} دقیقه ({unban_time_display}) به صورت خودکار حذف می‌شود" if (duration_seconds and scheduler_id) else (f"⚠️ برای ban موقت، باید در زمان {unban_time_display} دستی unban کنید" if unban_time_display else None)
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+@app.post("/api/clients/banned", tags=["Clients"])
+async def get_banned_clients(request: MikroTikConnection):
+    """
+    دریافت لیست کاربران ban شده
+    شامل IP, MAC, زمان ban, مدت ban, و روش‌های ban
+    """
+    try:
+        with get_connection(request) as conn:
+            banned_clients = []
+            
+            # پیدا کردن firewall rules با action=drop
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    filters = list(conn('/ip/firewall/filter/print'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/filter')
+                    filters = resource.get()
+                
+                # فیلتر کردن rules با action=drop و chain=input یا forward
+                # همه rules با action=drop در chain=input یا forward را به عنوان ban در نظر می‌گیریم
+                ban_rules = []
+                for f in filters:
+                    if (f.get('action') == 'drop' and 
+                        (f.get('chain') == 'input' or f.get('chain') == 'forward')):
+                        # همه drop rules را اضافه کن (بدون فیلتر comment)
+                        ban_rules.append(f)
+                
+                # گروه‌بندی rules بر اساس IP
+                ip_to_rules = {}
+                for rule in ban_rules:
+                    ip = rule.get('src-address', '')
+                    mac = rule.get('src-mac-address', '')
+                    chain = rule.get('chain', '')
+                    rule_id = rule.get('.id', rule.get('id'))
+                    comment = rule.get('comment', '')
+                    
+                    if ip:
+                        if ip not in ip_to_rules:
+                            ip_to_rules[ip] = {
+                                'ip_address': ip,
+                                'mac_address': mac if mac else None,
+                                'chains': [],
+                                'rule_ids': [],
+                                'comment': comment,
+                                'permanent': True,  # پیش‌فرض همیشگی است
+                                'unban_time': None,
+                                'scheduler_id': None
+                            }
+                        
+                        ip_to_rules[ip]['chains'].append(chain)
+                        if rule_id:
+                            ip_to_rules[ip]['rule_ids'].append(rule_id)
+                        if mac and not ip_to_rules[ip]['mac_address']:
+                            ip_to_rules[ip]['mac_address'] = mac
+                
+                # بررسی scheduler برای ban موقت
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        schedulers = list(conn('/system/scheduler/print'))
+                    else:
+                        resource = conn.get_resource('/system/scheduler')
+                        schedulers = resource.get()
+                    
+                    for sched in schedulers:
+                        sched_name = sched.get('name', '')
+                        if 'unban' in sched_name.lower():
+                            # استخراج IP از نام scheduler (مثلاً unban-192-168-88-251)
+                            ip_from_name = sched_name.replace('unban-', '').replace('-', '.')
+                            try:
+                                # بررسی اینکه آیا IP معتبر است
+                                import ipaddress
+                                ipaddress.ip_address(ip_from_name)
+                                
+                                if ip_from_name in ip_to_rules:
+                                    ip_to_rules[ip_from_name]['permanent'] = False
+                                    ip_to_rules[ip_from_name]['scheduler_id'] = sched.get('.id', sched.get('id'))
+                                    # استخراج زمان unban از scheduler
+                                    start_time = sched.get('start-time', '')
+                                    start_date = sched.get('start-date', '')
+                                    if start_time and start_date:
+                                        # تبدیل فرمت MikroTik به فرمت استاندارد
+                                        # start-date: jan/15/2024, start-time: 12:00:00
+                                        try:
+                                            month_map = {
+                                                'jan': '01', 'feb': '02', 'mar': '03', 'apr': '04',
+                                                'may': '05', 'jun': '06', 'jul': '07', 'aug': '08',
+                                                'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12'
+                                            }
+                                            date_parts = start_date.split('/')
+                                            if len(date_parts) == 3:
+                                                month_abbr = date_parts[0].lower()
+                                                day = date_parts[1]
+                                                year = date_parts[2]
+                                                month = month_map.get(month_abbr, '01')
+                                                ip_to_rules[ip_from_name]['unban_time'] = f"{year}-{month}-{day} {start_time}"
+                                        except:
+                                            pass
+                            except:
+                                pass
+                except:
+                    pass
+                
+                # تبدیل به لیست
+                banned_clients = list(ip_to_rules.values())
+                
+                # افزودن اطلاعات کامل دستگاه (مشابه /api/clients/connected)
+                for client in banned_clients:
+                    ip = client['ip_address']
+                    mac = client['mac_address']
+                    
+                    # پیدا کردن MAC از DHCP یا ARP اگر موجود نباشد
+                    if not mac:
+                        try:
+                            # جستجو در DHCP leases
+                            if LIBROUTEROS_AVAILABLE:
+                                dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
+                            else:
+                                resource = conn.get_resource('/ip/dhcp-server/lease')
+                                dhcp_leases = resource.get()
+                            
+                            for lease in dhcp_leases:
+                                if lease.get('address') == ip:
+                                    mac = lease.get('mac-address')
+                                    client['mac_address'] = mac
+                                    break
+                            
+                            # اگر در DHCP پیدا نشد، در ARP table جستجو کن
+                            if not mac:
+                                if LIBROUTEROS_AVAILABLE:
+                                    arp_entries = list(conn('/ip/arp/print'))
+                                else:
+                                    resource = conn.get_resource('/ip/arp')
+                                    arp_entries = resource.get()
+                                
+                                for arp in arp_entries:
+                                    if arp.get('address') == ip:
+                                        mac = arp.get('mac-address')
+                                        client['mac_address'] = mac
+                                        break
+                        except:
+                            pass
+                    
+                    # آماده‌سازی داده برای enrich_client_with_device_info
+                    client_data = {
+                        'ip_address': ip,
+                        'mac_address': mac if mac else 'N/A',
+                        'host_name': 'N/A'
+                    }
+                    
+                    # بررسی DHCP lease برای hostname
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
+                        else:
+                            resource = conn.get_resource('/ip/dhcp-server/lease')
+                            dhcp_leases = resource.get()
+                        
+                        for lease in dhcp_leases:
+                            if lease.get('address') == ip or (mac and lease.get('mac-address', '').upper() == mac.upper()):
+                                client['dhcp_lease'] = {
+                                    'address': lease.get('address'),
+                                    'mac_address': lease.get('mac-address'),
+                                    'host_name': lease.get('host-name', 'N/A'),
+                                    'block_access': lease.get('block-access', 'no') == 'yes'
+                                }
+                                # استفاده از hostname از DHCP
+                                if lease.get('host-name'):
+                                    client_data['host_name'] = lease.get('host-name')
+                                break
+                    except:
+                        pass
+                    
+                    # افزودن اطلاعات کامل دستگاه با استفاده از enrich_client_with_device_info
+                    try:
+                        enriched = await enrich_client_with_device_info(client_data)
+                        client.update({
+                            'device_brand': enriched.get('device_brand', 'Unknown'),
+                            'device_vendor': enriched.get('device_vendor', 'Unknown'),
+                            'device_type': enriched.get('device_type', 'Unknown'),
+                            'device_name': enriched.get('device_name', 'Unknown'),
+                            'hostname': enriched.get('hostname', 'N/A'),
+                            'is_phone': enriched.get('is_phone', False),
+                            'is_mobile': enriched.get('is_mobile', False)
+                        })
+                    except Exception as enrich_error:
+                        # اگر خطا در تشخیص دستگاه رخ داد، مقادیر پیش‌فرض را اضافه کن
+                        client.update({
+                            'device_brand': 'Unknown',
+                            'device_vendor': 'Unknown',
+                            'device_type': 'Unknown',
+                            'device_name': 'Unknown',
+                            'hostname': 'N/A',
+                            'is_phone': False,
+                            'is_mobile': False
+                        })
+                    
+                    # بررسی Wireless Access List
+                    if mac:
+                        try:
+                            if LIBROUTEROS_AVAILABLE:
+                                access_list = list(conn('/interface/wireless/access-list/print'))
+                            else:
+                                resource = conn.get_resource('/interface/wireless/access-list')
+                                access_list = resource.get()
+                            
+                            for acl in access_list:
+                                if acl.get('mac-address', '').upper() == mac.upper():
+                                    client['wireless_blocked'] = acl.get('action') in ['deny', 'reject']
+                                    break
+                        except:
+                            pass
+                
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"خطا در دریافت لیست ban شده‌ها: {str(e)}")
+            
+            return {
+                "status": "success",
+                "count": len(banned_clients),
+                "banned_clients": banned_clients
             }
     except HTTPException:
         raise
@@ -2518,14 +3148,19 @@ async def unban_client(request: UnbanRequest):
                     if request.mac_address and f.get('src-mac-address') == request.mac_address:
                         should_remove = True
                     
-                    if should_remove and f.get('action') == 'drop' and f.get('chain') == 'input':
+                    # حذف rules در هر دو chain (input و forward)
+                    if should_remove and f.get('action') == 'drop' and (f.get('chain') == 'input' or f.get('chain') == 'forward'):
                         rule_id = f.get('.id', f.get('id'))
-                        if LIBROUTEROS_AVAILABLE:
-                            conn('/ip/firewall/filter/remove', **{'.id': rule_id})
-                        else:
-                            resource = conn.get_resource('/ip/firewall/filter')
-                            resource.remove(id=rule_id)
-                        removed_count += 1
+                        try:
+                            if LIBROUTEROS_AVAILABLE:
+                                remove_gen = conn('/ip/firewall/filter/remove', **{'.id': rule_id})
+                                list(remove_gen)  # iterate کردن generator
+                            else:
+                                resource = conn.get_resource('/ip/firewall/filter')
+                                resource.remove(id=rule_id)
+                            removed_count += 1
+                        except:
+                            pass
                 
                 if removed_count > 0:
                     return {
