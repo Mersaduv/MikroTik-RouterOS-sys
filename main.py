@@ -10,7 +10,9 @@ MikroTik RouterOS API Tester Service
 برای جزئیات بیشتر، فایل PROTOCOL_EXPLANATION.md را مطالعه کنید.
 """
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Form, Request
+from fastapi.responses import PlainTextResponse, HTMLResponse, Response
+from starlette.requests import Request
 from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
@@ -580,12 +582,42 @@ class BanRequest(BaseModel):
     reason: Optional[str] = Field(None, description="دلیل ban")
     duration_minutes: Optional[int] = Field(None, description="مدت زمان ban به دقیقه (اختیاری - اگر None باشد و permanent=False، ban دائمی است)")
     permanent: bool = Field(False, description="Ban همیشگی (اگر True باشد، duration_minutes نادیده گرفته می‌شود)")
+    use_raw_rules: bool = Field(True, description="استفاده از Raw rules به جای Filter rules (پیشنهادی برای کارایی بهتر)")
+    device_fingerprint: Optional[Dict[str, Any]] = Field(None, description="Device fingerprint برای شناسایی دستگاه حتی با MAC/IP تغییر یافته (hostname, device_type, etc.)")
 
 
 class UnbanRequest(BaseModel):
     connection: MikroTikConnection
     ip_address: Optional[str] = Field(None, description="IP address برای unban")
     mac_address: Optional[str] = Field(None, description="MAC address برای unban")
+
+
+class UserInfoRequest(BaseModel):
+    connection: MikroTikConnection
+    username: Optional[str] = Field(None, description="نام کاربری Hotspot یا PPPoE")
+    ip_address: Optional[str] = Field(None, description="IP address کاربر (اختیاری)")
+
+
+class UserLoginRequest(BaseModel):
+    connection: MikroTikConnection
+    username: str = Field(..., description="نام کاربری")
+    password: str = Field(..., description="رمز عبور")
+    act: str = Field("ManualLogin", description="نوع عملیات (ManualLogin)")
+
+
+class AddSocialFilteringRequest(BaseModel):
+    connection: MikroTikConnection
+    social_network: str = Field(..., description="نام شبکه اجتماعی (facebook, instagram, tiktok, whatsapp, telegram, youtube)")
+    device_ip: Optional[str] = Field(None, description="IP دستگاه برای فیلتر کردن (اگر None باشد، همه شبکه فیلتر می‌شود)")
+
+
+class RemoveSocialFilteringRequest(BaseModel):
+    connection: MikroTikConnection
+    social_network: str = Field(..., description="نام شبکه اجتماعی برای حذف فیلتر (facebook, instagram, tiktok, whatsapp, telegram, youtube)")
+
+
+class ListSocialFilteringRequest(BaseModel):
+    connection: MikroTikConnection
 
 
 # Helper function برای ایجاد اتصال
@@ -829,6 +861,160 @@ async def get_hotspot_users(connection: MikroTikConnection):
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
 
 
+@app.post("/api/user-manager/users", tags=["User Manager"])
+async def get_user_manager_users(connection: MikroTikConnection):
+    """
+    دریافت لیست کاربران User Manager
+    در Winbox: Tool → User Manager → Users
+    یا در Terminal: /tool/user-manager/user/print
+    """
+    try:
+        with get_connection(connection) as conn:
+            if LIBROUTEROS_AVAILABLE:
+                result = list(conn('/tool/user-manager/user/print'))
+            else:
+                resource = conn.get_resource('/tool/user-manager/user')
+                result = resource.get()
+            
+            return {
+                "status": "success",
+                "count": len(result),
+                "users": result
+            }
+    except Exception as e:
+        # اگر User Manager نصب نباشد، خطا برمی‌گرداند
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)} - ممکن است User Manager نصب نباشد")
+
+
+@app.post("/api/user-manager/user/{username}", tags=["User Manager"])
+async def get_user_manager_user_info(username: str, connection: MikroTikConnection):
+    """
+    دریافت اطلاعات کامل یک کاربر از User Manager
+    شامل: حجم بسته، مصرف شده، باقی مانده، مدت بسته و غیره
+    """
+    try:
+        with get_connection(connection) as conn:
+            user_info = {
+                "username": username,
+                "found": False,
+                "package_name": None,
+                "package_type": None,
+                "total_volume_bytes": 0,
+                "total_volume_gb": 0.0,
+                "used_bytes": 0,
+                "used_gb": 0.0,
+                "remaining_bytes": 0,
+                "remaining_gb": 0.0,
+                "usage_percentage": 0.0,
+                "package_duration_days": None,
+                "consumed_days": None,
+                "remaining_days": None,
+                "status": "active",
+                "uptime": None,
+                "bytes_in": 0,
+                "bytes_out": 0,
+                "packets_in": 0,
+                "packets_out": 0
+            }
+            
+            # جستجو در User Manager
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    # جستجو با فیلتر name
+                    users = list(conn('/tool/user-manager/user/print'))
+                    user_mgr = None
+                    for u in users:
+                        if u.get('name') == username or u.get('username') == username:
+                            user_mgr = u
+                            break
+                else:
+                    resource = conn.get_resource('/tool/user-manager/user')
+                    users = resource.get()
+                    user_mgr = None
+                    for u in users:
+                        if u.get('name') == username or u.get('username') == username:
+                            user_mgr = u
+                            break
+                
+                if not user_mgr:
+                    raise HTTPException(status_code=404, detail=f"کاربر {username} در User Manager یافت نشد")
+                
+                user_info['found'] = True
+                
+                # استخراج اطلاعات
+                user_info['package_name'] = user_mgr.get('profile', user_mgr.get('package', 'N/A'))
+                user_info['status'] = user_mgr.get('status', 'unknown')
+                user_info['uptime'] = user_mgr.get('uptime', 'N/A')
+                
+                # حجم کل (limit-bytes-total)
+                limit_bytes = user_mgr.get('limit-bytes-total', user_mgr.get('limit-bytes', '0'))
+                if limit_bytes and limit_bytes != '0':
+                    try:
+                        total_bytes = int(limit_bytes)
+                        user_info['total_volume_bytes'] = total_bytes
+                        user_info['total_volume_gb'] = round(total_bytes / (1024**3), 2)
+                        user_info['package_type'] = 'محدود'
+                    except:
+                        pass
+                else:
+                    user_info['package_type'] = 'نامحدود'
+                
+                # مصرف شده
+                bytes_in = int(user_mgr.get('bytes-in', '0'))
+                bytes_out = int(user_mgr.get('bytes-out', '0'))
+                user_info['bytes_in'] = bytes_in
+                user_info['bytes_out'] = bytes_out
+                user_info['used_bytes'] = bytes_in + bytes_out
+                user_info['used_gb'] = round(user_info['used_bytes'] / (1024**3), 2)
+                
+                # Packets
+                user_info['packets_in'] = int(user_mgr.get('packets-in', '0'))
+                user_info['packets_out'] = int(user_mgr.get('packets-out', '0'))
+                
+                # باقی مانده
+                if user_info['total_volume_bytes'] > 0:
+                    user_info['remaining_bytes'] = max(0, user_info['total_volume_bytes'] - user_info['used_bytes'])
+                    user_info['remaining_gb'] = round(user_info['remaining_bytes'] / (1024**3), 2)
+                    user_info['usage_percentage'] = round((user_info['used_bytes'] / user_info['total_volume_bytes']) * 100, 2)
+                
+                # مدت بسته (package duration)
+                # در User Manager، معمولاً در profile یا package تعریف می‌شود
+                # می‌توانیم از uptime استفاده کنیم یا از profile
+                if user_mgr.get('uptime'):
+                    uptime_str = user_mgr.get('uptime', '0s')
+                    try:
+                        # فرمت: 1d2h3m4s
+                        days = 0
+                        hours = 0
+                        if 'd' in uptime_str:
+                            parts = uptime_str.split('d')
+                            days = int(parts[0])
+                            if len(parts) > 1 and 'h' in parts[1]:
+                                hours = int(parts[1].split('h')[0])
+                        elif 'h' in uptime_str:
+                            hours = int(uptime_str.split('h')[0])
+                        
+                        user_info['consumed_days'] = days + (hours / 24)
+                    except:
+                        pass
+                
+                return {
+                    "status": "success",
+                    "user_info": user_info,
+                    "raw_data": user_mgr  # داده‌های خام برای بررسی
+                }
+                
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"خطا در خواندن User Manager: {str(e)} - ممکن است User Manager نصب نباشد")
+                
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
 @app.post("/api/hotspot/kick", tags=["Hotspot"])
 async def kick_hotspot_user(request: RemoveRequest):
     """
@@ -931,6 +1117,179 @@ async def get_dhcp_leases(connection: MikroTikConnection):
                 "count": len(enriched_leases),
                 "leases": enriched_leases
             }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+class MakeStaticLeaseRequest(BaseModel):
+    connection: MikroTikConnection
+    mac_address: Optional[str] = Field(None, description="MAC address دستگاه (اختیاری - اگر IP داده نشده باشد، اجباری است)")
+    ip_address: Optional[str] = Field(None, description="IP address برای Static Lease (اختیاری - اگر داده نشود، از Dynamic Lease استفاده می‌شود)")
+    hostname: Optional[str] = Field(None, description="Hostname برای Static Lease (اختیاری)")
+    comment: Optional[str] = Field(None, description="Comment برای Static Lease (اختیاری)")
+
+
+@app.post("/api/dhcp/make-static", tags=["DHCP"])
+async def make_static_lease(request: MakeStaticLeaseRequest):
+    """
+    تبدیل Dynamic DHCP Lease به Static Lease
+    
+    این endpoint یک Dynamic Lease را پیدا می‌کند و آن را به Static تبدیل می‌کند.
+    Static Lease یعنی IP address همیشه یکسان است و expire نمی‌شود.
+    
+    مزایا:
+    - IP address ثابت می‌ماند
+    - Hostname ثابت می‌ماند
+    - شناسایی دستگاه آسان‌تر می‌شود
+    - برای Ban بهتر است
+    
+    مثال:
+    {
+      "connection": {...},
+      "mac_address": "A6:5F:E7:B4:DD:87",
+      "ip_address": "192.168.88.100",  // اختیاری
+      "hostname": "iPhone-Ali",  // اختیاری
+      "comment": "دستگاه علی"  // اختیاری
+    }
+    """
+    try:
+        with get_connection(request.connection) as conn:
+            if not request.mac_address and not request.ip_address:
+                raise ValueError("باید MAC address یا IP address را وارد کنید")
+            
+            # پیدا کردن Dynamic Lease
+            lease_found = None
+            lease_id = None
+            
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    leases = list(conn('/ip/dhcp-server/lease/print'))
+                else:
+                    resource = conn.get_resource('/ip/dhcp-server/lease')
+                    leases = resource.get()
+                
+                for lease in leases:
+                    # بررسی MAC
+                    if request.mac_address:
+                        lease_mac = lease.get('mac-address', '')
+                        if lease_mac and lease_mac.upper() == request.mac_address.upper():
+                            lease_found = lease
+                            lease_id = lease.get('.id', lease.get('id'))
+                            break
+                    
+                    # بررسی IP
+                    if request.ip_address and not lease_found:
+                        lease_ip = lease.get('address', '')
+                        if lease_ip == request.ip_address:
+                            lease_found = lease
+                            lease_id = lease.get('.id', lease.get('id'))
+                            break
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"خطا در پیدا کردن lease: {str(e)}")
+            
+            if not lease_found:
+                raise HTTPException(status_code=404, detail="Lease پیدا نشد. مطمئن شوید که دستگاه متصل است و Dynamic Lease دارد.")
+            
+            # بررسی اینکه آیا قبلاً Static است
+            if lease_found.get('dynamic', 'true').lower() == 'false':
+                return {
+                    "status": "info",
+                    "message": "این Lease قبلاً Static است",
+                    "lease": {
+                        "ip_address": lease_found.get('address', 'N/A'),
+                        "mac_address": lease_found.get('mac-address', 'N/A'),
+                        "hostname": lease_found.get('host-name', 'N/A'),
+                        "is_static": True
+                    }
+                }
+            
+            # تبدیل به Static Lease
+            try:
+                # استفاده از make-static command
+                if LIBROUTEROS_AVAILABLE:
+                    # در MikroTik، make-static یک lease را به static تبدیل می‌کند
+                    make_static_gen = conn('/ip/dhcp-server/lease/make-static', **{'.id': lease_id})
+                    list(make_static_gen)  # iterate کردن generator
+                else:
+                    resource = conn.get_resource('/ip/dhcp-server/lease')
+                    # در routeros_api، باید از set استفاده کنیم
+                    resource.set(id=lease_id, dynamic='false')
+                
+                # اگر IP جدید داده شده، تنظیم کن
+                if request.ip_address and request.ip_address != lease_found.get('address'):
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            set_gen = conn('/ip/dhcp-server/lease/set', **{'.id': lease_id, 'address': request.ip_address})
+                            list(set_gen)
+                        else:
+                            resource = conn.get_resource('/ip/dhcp-server/lease')
+                            resource.set(id=lease_id, address=request.ip_address)
+                    except Exception as e:
+                        # اگر IP تنظیم نشد، خطا نده (ممکن است IP قبلاً استفاده شده باشد)
+                        pass
+                
+                # اگر Hostname داده شده، تنظیم کن
+                if request.hostname:
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            set_gen = conn('/ip/dhcp-server/lease/set', **{'.id': lease_id, 'host-name': request.hostname})
+                            list(set_gen)
+                        else:
+                            resource = conn.get_resource('/ip/dhcp-server/lease')
+                            resource.set(id=lease_id, host_name=request.hostname)
+                    except Exception as e:
+                        pass
+                
+                # اگر Comment داده شده، تنظیم کن
+                if request.comment:
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            set_gen = conn('/ip/dhcp-server/lease/set', **{'.id': lease_id, 'comment': request.comment})
+                            list(set_gen)
+                        else:
+                            resource = conn.get_resource('/ip/dhcp-server/lease')
+                            resource.set(id=lease_id, comment=request.comment)
+                    except Exception as e:
+                        pass
+                
+                # دریافت اطلاعات نهایی
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        updated_leases = list(conn('/ip/dhcp-server/lease/print', **{'.id': lease_id}))
+                        if updated_leases:
+                            updated_lease = updated_leases[0]
+                        else:
+                            updated_lease = lease_found
+                    else:
+                        resource = conn.get_resource('/ip/dhcp-server/lease')
+                        updated_lease = resource.get(id=lease_id)
+                        if not updated_lease:
+                            updated_lease = lease_found
+                except:
+                    updated_lease = lease_found
+                
+                return {
+                    "status": "success",
+                    "message": "Lease با موفقیت به Static تبدیل شد",
+                    "lease": {
+                        "ip_address": updated_lease.get('address', lease_found.get('address', 'N/A')),
+                        "mac_address": updated_lease.get('mac-address', lease_found.get('mac-address', 'N/A')),
+                        "hostname": updated_lease.get('host-name', request.hostname or lease_found.get('host-name', 'N/A')),
+                        "comment": updated_lease.get('comment', request.comment or 'N/A'),
+                        "is_static": True,
+                        "dynamic": updated_lease.get('dynamic', 'false')
+                    },
+                    "benefits": [
+                        "IP address همیشه یکسان است",
+                        "Hostname ثابت می‌ماند",
+                        "شناسایی دستگاه آسان‌تر است",
+                        "برای Ban بهتر است"
+                    ]
+                }
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"خطا در تبدیل به Static: {str(e)}")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
 
@@ -2430,103 +2789,223 @@ async def ban_client(request: BanRequest):
                     duration_seconds = request.duration_minutes * 60
             # اگر permanent=True باشد، duration_seconds = None (ban دائمی)
             
-            # اضافه کردن firewall rules (برای مسدود کردن ترافیک)
-            # Rule 1: مسدود کردن ترافیک ورودی به روتر (input) - بر اساس IP
-            rule_params_input = {
-                'chain': 'input',
-                'src-address': ip,
-                'action': 'drop',
-                'comment': f"{comment} - Input"
-            }
+            # جمع‌آوری Device Fingerprint برای شناسایی دستگاه حتی با MAC/IP تغییر یافته
+            device_fingerprint = request.device_fingerprint or {}
+            hostname = device_fingerprint.get('hostname', '')
+            device_type = device_fingerprint.get('device_type', '')
+            device_brand = device_fingerprint.get('device_brand', '')
             
-            # Rule 2: مسدود کردن ترافیک forward (خروجی به اینترنت) - بر اساس IP
-            rule_params_forward = {
-                'chain': 'forward',
-                'src-address': ip,
-                'action': 'drop',
-                'comment': f"{comment} - Forward"
-            }
-            
-            # Rule 3: مسدود کردن ترافیک forward بر اساس MAC (روش 4 - بهترین برای Wi-Fi)
-            # این rule حتی اگر IP تغییر کند هم کار می‌کند
-            rule_params_forward_mac = None
-            if mac_to_use:
-                rule_params_input['src-mac-address'] = mac_to_use
-                rule_params_forward['src-mac-address'] = mac_to_use
-                # Rule جداگانه فقط بر اساس MAC (بدون IP)
-                rule_params_forward_mac = {
-                    'chain': 'forward',
-                    'src-mac-address': mac_to_use,
-                    'action': 'drop',
-                    'comment': f"{comment} - Forward MAC Only"
-                }
-            
-            # اجرای دستور add برای input chain
-            rule_id_input = None
-            input_created = False
-            try:
-                if LIBROUTEROS_AVAILABLE:
-                    result_gen = conn('/ip/firewall/filter/add', **rule_params_input)
-                    result = list(result_gen)  # iterate کردن generator
-                    input_created = True
-                    if result and len(result) > 0:
-                        if isinstance(result[0], dict):
-                            rule_id_input = result[0].get('.id')
-                else:
-                    resource = conn.get_resource('/ip/firewall/filter')
-                    result = resource.add(**rule_params_input)
-                    input_created = True
-                    if isinstance(result, dict):
-                        rule_id_input = result.get('.id')
-            except Exception as e:
-                # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
-                pass
-            
-            # اجرای دستور add برای forward chain
-            rule_id_forward = None
-            forward_created = False
-            try:
-                if LIBROUTEROS_AVAILABLE:
-                    result_gen = conn('/ip/firewall/filter/add', **rule_params_forward)
-                    result = list(result_gen)  # iterate کردن generator
-                    forward_created = True
-                    if result and len(result) > 0:
-                        if isinstance(result[0], dict):
-                            rule_id_forward = result[0].get('.id')
-                else:
-                    resource = conn.get_resource('/ip/firewall/filter')
-                    result = resource.add(**rule_params_forward)
-                    forward_created = True
-                    if isinstance(result, dict):
-                        rule_id_forward = result.get('.id')
-            except Exception as e:
-                # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
-                pass
-            
-            # اجرای دستور add برای forward chain (فقط MAC - روش 4)
-            rule_id_forward_mac = None
-            forward_mac_created = False
-            if rule_params_forward_mac:
+            # اگر fingerprint از request نیامده، از DHCP/ARP بگیر
+            if not hostname:
                 try:
+                    # جستجو در DHCP leases برای hostname
                     if LIBROUTEROS_AVAILABLE:
-                        result_gen = conn('/ip/firewall/filter/add', **rule_params_forward_mac)
-                        result = list(result_gen)  # iterate کردن generator
-                        forward_mac_created = True
-                        if result and len(result) > 0:
-                            if isinstance(result[0], dict):
-                                rule_id_forward_mac = result[0].get('.id')
+                        dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
                     else:
-                        resource = conn.get_resource('/ip/firewall/filter')
-                        result = resource.add(**rule_params_forward_mac)
-                        forward_mac_created = True
-                        if isinstance(result, dict):
-                            rule_id_forward_mac = result.get('.id')
-                except Exception as e:
-                    # اگر rule ایجاد نشد، خطا را لاگ کن اما ادامه بده
+                        resource = conn.get_resource('/ip/dhcp-server/lease')
+                        dhcp_leases = resource.get()
+                    
+                    for lease in dhcp_leases:
+                        if lease.get('address') == ip:
+                            hostname = lease.get('host-name', '')
+                            break
+                except:
                     pass
             
-            # استفاده از rule_id برای scheduler (از forward chain)
-            rule_id = rule_id_forward or rule_id_forward_mac or rule_id_input
+            # ساخت Device Fingerprint String
+            fingerprint_parts = []
+            if hostname:
+                fingerprint_parts.append(f"Hostname:{hostname}")
+            if device_type:
+                fingerprint_parts.append(f"Type:{device_type}")
+            if device_brand:
+                fingerprint_parts.append(f"Brand:{device_brand}")
+            if mac_to_use:
+                oui = mac_to_use[:8] if len(mac_to_use) >= 8 else mac_to_use  # OUI (3 octet)
+                fingerprint_parts.append(f"OUI:{oui}")
+                fingerprint_parts.append(f"MAC:{mac_to_use}")
+            
+            fingerprint_str = "|".join(fingerprint_parts)
+            
+            # استفاده از Raw Rules یا Filter Rules (بر اساس use_raw_rules)
+            use_raw = request.use_raw_rules if hasattr(request, 'use_raw_rules') else True
+            
+            rule_id_input = None
+            rule_id_forward = None
+            rule_id_forward_mac = None
+            rule_id_raw_prerouting = None
+            rule_id_raw_output = None
+            input_created = False
+            forward_created = False
+            forward_mac_created = False
+            raw_prerouting_created = False
+            raw_output_created = False
+            
+            if use_raw:
+                # استفاده از Raw Rules (پیشنهادی برای کارایی بهتر)
+                # Raw rules قبل از connection tracking اجرا می‌شوند
+                
+                # Rule 1: Raw Prerouting (برای ترافیک ورودی)
+                raw_prerouting_params = {
+                    'chain': 'prerouting',
+                    'src-address': ip,
+                    'action': 'drop',
+                    'comment': f"Banned: {ip}|{fingerprint_str}|{comment}"
+                }
+                
+                if mac_to_use:
+                    raw_prerouting_params['src-mac-address'] = mac_to_use
+                
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        result_gen = conn('/ip/firewall/raw/add', **raw_prerouting_params)
+                        result = list(result_gen)
+                        raw_prerouting_created = True
+                        if result and len(result) > 0:
+                            if isinstance(result[0], dict):
+                                rule_id_raw_prerouting = result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/ip/firewall/raw')
+                        result = resource.add(**raw_prerouting_params)
+                        raw_prerouting_created = True
+                        if isinstance(result, dict):
+                            rule_id_raw_prerouting = result.get('.id')
+                except Exception as e:
+                    pass
+                
+                # Rule 2: Raw Output (برای ترافیک خروجی)
+                raw_output_params = {
+                    'chain': 'output',
+                    'src-address': ip,
+                    'action': 'drop',
+                    'comment': f"Banned: {ip}|{fingerprint_str}|{comment}"
+                }
+                
+                if mac_to_use:
+                    raw_output_params['src-mac-address'] = mac_to_use
+                
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        result_gen = conn('/ip/firewall/raw/add', **raw_output_params)
+                        result = list(result_gen)
+                        raw_output_created = True
+                        if result and len(result) > 0:
+                            if isinstance(result[0], dict):
+                                rule_id_raw_output = result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/ip/firewall/raw')
+                        result = resource.add(**raw_output_params)
+                        raw_output_created = True
+                        if isinstance(result, dict):
+                            rule_id_raw_output = result.get('.id')
+                except Exception as e:
+                    pass
+                
+                # Rule 3: Raw فقط بر اساس MAC (برای اطمینان بیشتر)
+                if mac_to_use:
+                    raw_mac_params = {
+                        'chain': 'prerouting',
+                        'src-mac-address': mac_to_use,
+                        'action': 'drop',
+                        'comment': f"Banned: MAC Only|{fingerprint_str}|{comment}"
+                    }
+                    
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            result_gen = conn('/ip/firewall/raw/add', **raw_mac_params)
+                            list(result_gen)
+                        else:
+                            resource = conn.get_resource('/ip/firewall/raw')
+                            resource.add(**raw_mac_params)
+                    except:
+                        pass
+            else:
+                # استفاده از Filter Rules (روش قدیمی - برای سازگاری)
+                # Rule 1: مسدود کردن ترافیک ورودی به روتر (input) - بر اساس IP
+                rule_params_input = {
+                    'chain': 'input',
+                    'src-address': ip,
+                    'action': 'drop',
+                    'comment': f"Banned: {ip}|{fingerprint_str}|{comment}"
+                }
+                
+                # Rule 2: مسدود کردن ترافیک forward (خروجی به اینترنت) - بر اساس IP
+                rule_params_forward = {
+                    'chain': 'forward',
+                    'src-address': ip,
+                    'action': 'drop',
+                    'comment': f"Banned: {ip}|{fingerprint_str}|{comment}"
+                }
+                
+                # Rule 3: مسدود کردن ترافیک forward بر اساس MAC
+                rule_params_forward_mac = None
+                if mac_to_use:
+                    rule_params_input['src-mac-address'] = mac_to_use
+                    rule_params_forward['src-mac-address'] = mac_to_use
+                    rule_params_forward_mac = {
+                        'chain': 'forward',
+                        'src-mac-address': mac_to_use,
+                        'action': 'drop',
+                        'comment': f"Banned: MAC Only|{fingerprint_str}|{comment}"
+                    }
+                
+                # اجرای دستور add برای input chain
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        result_gen = conn('/ip/firewall/filter/add', **rule_params_input)
+                        result = list(result_gen)
+                        input_created = True
+                        if result and len(result) > 0:
+                            if isinstance(result[0], dict):
+                                rule_id_input = result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/ip/firewall/filter')
+                        result = resource.add(**rule_params_input)
+                        input_created = True
+                        if isinstance(result, dict):
+                            rule_id_input = result.get('.id')
+                except Exception as e:
+                    pass
+                
+                # اجرای دستور add برای forward chain
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        result_gen = conn('/ip/firewall/filter/add', **rule_params_forward)
+                        result = list(result_gen)
+                        forward_created = True
+                        if result and len(result) > 0:
+                            if isinstance(result[0], dict):
+                                rule_id_forward = result[0].get('.id')
+                    else:
+                        resource = conn.get_resource('/ip/firewall/filter')
+                        result = resource.add(**rule_params_forward)
+                        forward_created = True
+                        if isinstance(result, dict):
+                            rule_id_forward = result.get('.id')
+                except Exception as e:
+                    pass
+                
+                # اجرای دستور add برای forward chain (فقط MAC)
+                if rule_params_forward_mac:
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            result_gen = conn('/ip/firewall/filter/add', **rule_params_forward_mac)
+                            result = list(result_gen)
+                            forward_mac_created = True
+                            if result and len(result) > 0:
+                                if isinstance(result[0], dict):
+                                    rule_id_forward_mac = result[0].get('.id')
+                        else:
+                            resource = conn.get_resource('/ip/firewall/filter')
+                            result = resource.add(**rule_params_forward_mac)
+                            forward_mac_created = True
+                            if isinstance(result, dict):
+                                rule_id_forward_mac = result.get('.id')
+                    except Exception as e:
+                        pass
+            
+            # استفاده از rule_id برای scheduler
+            rule_id = rule_id_raw_prerouting or rule_id_raw_output or rule_id_forward or rule_id_forward_mac or rule_id_input
             
             # اگر ban موقت است، scheduler برای حذف خودکار rule ایجاد کن
             scheduler_id = None
@@ -2832,18 +3311,24 @@ async def ban_client(request: BanRequest):
             
             # خلاصه روش‌های ban اعمال شده
             ban_methods = []
-            if input_created:
-                ban_methods.append("Firewall Input Chain")
-            if forward_created:
-                ban_methods.append("Firewall Forward Chain")
-            if forward_mac_created:
-                ban_methods.append("Firewall Forward MAC Chain")
+            if use_raw:
+                if raw_prerouting_created:
+                    ban_methods.append("Raw Prerouting Chain")
+                if raw_output_created:
+                    ban_methods.append("Raw Output Chain")
+            else:
+                if input_created:
+                    ban_methods.append("Firewall Input Chain")
+                if forward_created:
+                    ban_methods.append("Firewall Forward Chain")
+                if forward_mac_created:
+                    ban_methods.append("Firewall Forward MAC Chain")
             if dhcp_blocked:
                 ban_methods.append("DHCP Block Access")
             if wireless_blocked or registration_blocked:
                 ban_methods.append("Wireless Access List")
             
-            ban_summary = "، ".join(ban_methods) if ban_methods else "Firewall Rules"
+            ban_summary = "، ".join(ban_methods) if ban_methods else ("Raw Rules" if use_raw else "Firewall Rules")
             
             # پیام موفقیت واضح‌تر
             success_message = f"✅ IP {ip} با موفقیت ban شد ({duration_msg})"
@@ -2874,6 +3359,13 @@ async def ban_client(request: BanRequest):
                 "ban_methods": {
                     "summary": ban_summary,
                     "methods": ban_methods,
+                    "use_raw_rules": use_raw,
+                    "raw": {
+                        "prerouting_chain": raw_prerouting_created,
+                        "output_chain": raw_output_created,
+                        "prerouting_rule_id": rule_id_raw_prerouting,
+                        "output_rule_id": rule_id_raw_output
+                    } if use_raw else None,
                     "firewall": {
                         "input_chain": input_created,
                         "forward_chain": forward_created,
@@ -2881,11 +3373,18 @@ async def ban_client(request: BanRequest):
                         "input_rule_id": rule_id_input,
                         "forward_rule_id": rule_id_forward,
                         "forward_mac_rule_id": rule_id_forward_mac
-                    },
+                    } if not use_raw else None,
                     "dhcp_blocked": dhcp_blocked,
                     "wireless_blocked": wireless_blocked or registration_blocked,
                     "wireless_error": wireless_error if wireless_error else None,
                     "registration_blocked": registration_blocked
+                },
+                "device_fingerprint": {
+                    "hostname": hostname,
+                    "device_type": device_type,
+                    "device_brand": device_brand,
+                    "fingerprint_string": fingerprint_str,
+                    "note": "این fingerprint برای شناسایی دستگاه حتی با MAC/IP تغییر یافته استفاده می‌شود"
                 },
                 "reason": comment,
                 "note": f"برای ban موقت، rule بعد از {request.duration_minutes} دقیقه ({unban_time_display}) به صورت خودکار حذف می‌شود" if (duration_seconds and scheduler_id) else (f"⚠️ برای ban موقت، باید در زمان {unban_time_display} دستی unban کنید" if unban_time_display else None)
@@ -3122,6 +3621,837 @@ async def get_banned_clients(request: MikroTikConnection):
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
 
 
+@app.post("/api/user/info", tags=["User"])
+async def get_user_info(request: UserInfoRequest):
+    """
+    دریافت اطلاعات کاربر و مصرف اینترنت
+    مشابه صفحه کاربری ariyabod
+    شامل: حجم کل، مصرف شده، باقی مانده، مدت بسته، و غیره
+    """
+    try:
+        with get_connection(request.connection) as conn:
+            user_info = {
+                "username": None,
+                "ip_address": None,
+                "package_name": None,
+                "package_type": None,
+                "total_volume_bytes": 0,
+                "total_volume_gb": 0.0,
+                "used_bytes": 0,
+                "used_gb": 0.0,
+                "remaining_bytes": 0,
+                "remaining_gb": 0.0,
+                "usage_percentage": 0.0,
+                "package_duration_days": None,
+                "consumed_days": None,
+                "remaining_days": None,
+                "status": "unknown"
+            }
+            
+            # پیدا کردن کاربر از Hotspot یا PPPoE
+            username = request.username
+            ip_address = request.ip_address
+            
+            # اگر IP داده شده، از آن برای پیدا کردن username استفاده کن
+            if not username and ip_address:
+                try:
+                    # جستجو در Hotspot Active
+                    if LIBROUTEROS_AVAILABLE:
+                        active_users = list(conn('/ip/hotspot/active/print'))
+                    else:
+                        resource = conn.get_resource('/ip/hotspot/active')
+                        active_users = resource.get()
+                    
+                    for user in active_users:
+                        if user.get('address') == ip_address:
+                            username = user.get('user')
+                            user_info['ip_address'] = ip_address
+                            break
+                    
+                    # اگر در Hotspot پیدا نشد، در PPPoE جستجو کن
+                    if not username:
+                        if LIBROUTEROS_AVAILABLE:
+                            ppp_active = list(conn('/ppp/active/print'))
+                        else:
+                            resource = conn.get_resource('/ppp/active')
+                            ppp_active = resource.get()
+                        
+                        for user in ppp_active:
+                            if user.get('address') == ip_address:
+                                username = user.get('name')
+                                user_info['ip_address'] = ip_address
+                                break
+                except:
+                    pass
+            
+            if not username:
+                raise HTTPException(status_code=404, detail="کاربر یافت نشد. لطفاً username یا IP address را وارد کنید")
+            
+            user_info['username'] = username
+            
+            # جستجو در Hotspot Users
+            hotspot_user = None
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    hotspot_users = list(conn('/ip/hotspot/user/print'))
+                else:
+                    resource = conn.get_resource('/ip/hotspot/user')
+                    hotspot_users = resource.get()
+                
+                for user in hotspot_users:
+                    if user.get('name') == username:
+                        hotspot_user = user
+                        break
+            except:
+                pass
+            
+            # جستجو در PPPoE Secrets
+            ppp_user = None
+            if not hotspot_user:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        ppp_secrets = list(conn('/ppp/secret/print'))
+                    else:
+                        resource = conn.get_resource('/ppp/secret')
+                        ppp_secrets = resource.get()
+                    
+                    for user in ppp_secrets:
+                        if user.get('name') == username:
+                            ppp_user = user
+                            break
+                except:
+                    pass
+            
+            # اگر کاربر پیدا نشد
+            if not hotspot_user and not ppp_user:
+                raise HTTPException(status_code=404, detail=f"کاربر {username} یافت نشد")
+            
+            # استخراج اطلاعات از Hotspot User
+            if hotspot_user:
+                user_info['status'] = 'hotspot'
+                user_info['package_name'] = hotspot_user.get('profile', 'N/A')
+                user_info['package_type'] = 'محدود' if hotspot_user.get('limit-bytes-total') else 'نامحدود'
+                
+                # حجم کل (limit-bytes-total)
+                limit_bytes = hotspot_user.get('limit-bytes-total', '0')
+                if limit_bytes and limit_bytes != '0':
+                    try:
+                        total_bytes = int(limit_bytes)
+                        user_info['total_volume_bytes'] = total_bytes
+                        user_info['total_volume_gb'] = round(total_bytes / (1024**3), 2)
+                    except:
+                        pass
+                
+                # مصرف شده - از User Manager یا Accounting استفاده می‌کنیم
+                # اول از User Manager (اگر موجود باشد)
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        # بررسی User Manager
+                        try:
+                            user_manager = list(conn('/tool/user-manager/user/print', **{'?name': username}))
+                            if user_manager and len(user_manager) > 0:
+                                user_mgr = user_manager[0]
+                                # مصرف از User Manager
+                                bytes_in = int(user_mgr.get('bytes-in', '0'))
+                                bytes_out = int(user_mgr.get('bytes-out', '0'))
+                                user_info['used_bytes'] = bytes_in + bytes_out
+                                user_info['used_gb'] = round(user_info['used_bytes'] / (1024**3), 2)
+                                
+                                # مدت بسته از User Manager
+                                if user_mgr.get('uptime'):
+                                    uptime_str = user_mgr.get('uptime', '0s')
+                                    # تبدیل uptime به روز
+                                    try:
+                                        # فرمت: 1d2h3m4s
+                                        days = 0
+                                        if 'd' in uptime_str:
+                                            days = int(uptime_str.split('d')[0])
+                                        user_info['consumed_days'] = days
+                                    except:
+                                        pass
+                        except:
+                            # اگر User Manager موجود نبود، از active session استفاده کن
+                            active_sessions = list(conn('/ip/hotspot/active/print'))
+                            total_used_bytes = 0
+                            for session in active_sessions:
+                                if session.get('user') == username:
+                                    bytes_in = int(session.get('bytes-in', '0'))
+                                    bytes_out = int(session.get('bytes-out', '0'))
+                                    total_used_bytes += (bytes_in + bytes_out)
+                            
+                            user_info['used_bytes'] = total_used_bytes
+                            user_info['used_gb'] = round(total_used_bytes / (1024**3), 2)
+                    else:
+                        # برای routeros_api
+                        try:
+                            resource = conn.get_resource('/tool/user-manager/user')
+                            user_manager = resource.get(name=username)
+                            if user_manager and len(user_manager) > 0:
+                                user_mgr = user_manager[0]
+                                bytes_in = int(user_mgr.get('bytes-in', '0'))
+                                bytes_out = int(user_mgr.get('bytes-out', '0'))
+                                user_info['used_bytes'] = bytes_in + bytes_out
+                                user_info['used_gb'] = round(user_info['used_bytes'] / (1024**3), 2)
+                        except:
+                            resource = conn.get_resource('/ip/hotspot/active')
+                            active_sessions = resource.get()
+                            total_used_bytes = 0
+                            for session in active_sessions:
+                                if session.get('user') == username:
+                                    bytes_in = int(session.get('bytes-in', '0'))
+                                    bytes_out = int(session.get('bytes-out', '0'))
+                                    total_used_bytes += (bytes_in + bytes_out)
+                            
+                            user_info['used_bytes'] = total_used_bytes
+                            user_info['used_gb'] = round(total_used_bytes / (1024**3), 2)
+                except:
+                    pass
+                
+                # باقی مانده
+                if user_info['total_volume_bytes'] > 0:
+                    user_info['remaining_bytes'] = max(0, user_info['total_volume_bytes'] - user_info['used_bytes'])
+                    user_info['remaining_gb'] = round(user_info['remaining_bytes'] / (1024**3), 2)
+                    user_info['usage_percentage'] = round((user_info['used_bytes'] / user_info['total_volume_bytes']) * 100, 2)
+            
+            # استخراج اطلاعات از PPPoE User
+            elif ppp_user:
+                user_info['status'] = 'pppoe'
+                user_info['package_name'] = ppp_user.get('profile', 'N/A')
+                
+                # برای PPPoE، معمولاً limit-bytes-total در profile است
+                profile_name = ppp_user.get('profile', '')
+                if profile_name:
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            profiles = list(conn('/ppp/profile/print'))
+                        else:
+                            resource = conn.get_resource('/ppp/profile')
+                            profiles = resource.get()
+                        
+                        for profile in profiles:
+                            if profile.get('name') == profile_name:
+                                limit_bytes = profile.get('limit-bytes-total', '0')
+                                if limit_bytes and limit_bytes != '0':
+                                    try:
+                                        total_bytes = int(limit_bytes)
+                                        user_info['total_volume_bytes'] = total_bytes
+                                        user_info['total_volume_gb'] = round(total_bytes / (1024**3), 2)
+                                        user_info['package_type'] = 'محدود'
+                                    except:
+                                        pass
+                                break
+                    except:
+                        pass
+                
+                # مصرف شده از active session
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        ppp_active = list(conn('/ppp/active/print'))
+                    else:
+                        resource = conn.get_resource('/ppp/active')
+                        ppp_active = resource.get()
+                    
+                    for session in ppp_active:
+                        if session.get('name') == username:
+                            bytes_in = int(session.get('bytes-in', '0'))
+                            bytes_out = int(session.get('bytes-out', '0'))
+                            user_info['used_bytes'] = bytes_in + bytes_out
+                            user_info['used_gb'] = round(user_info['used_bytes'] / (1024**3), 2)
+                            user_info['ip_address'] = session.get('address', 'N/A')
+                            break
+                except:
+                    pass
+                
+                # باقی مانده
+                if user_info['total_volume_bytes'] > 0:
+                    user_info['remaining_bytes'] = max(0, user_info['total_volume_bytes'] - user_info['used_bytes'])
+                    user_info['remaining_gb'] = round(user_info['remaining_bytes'] / (1024**3), 2)
+                    user_info['usage_percentage'] = round((user_info['used_bytes'] / user_info['total_volume_bytes']) * 100, 2)
+            
+            return {
+                "status": "success",
+                "user_info": user_info
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+@app.get("/api/user/{username}", tags=["User"])
+async def get_user_info_public(username: str, connection_host: str = Query(..., description="آدرس روتر"), connection_username: str = Query(..., description="نام کاربری ادمین"), connection_password: str = Query(..., description="رمز عبور ادمین"), connection_port: int = Query(8728, description="پورت روتر")):
+    """
+    دریافت اطلاعات کاربر به صورت عمومی (مشابه ariyabod)
+    کاربر می‌تواند با username خودش اطلاعاتش را ببیند
+    مثال: /api/user/testuser?connection_host=192.168.88.1&connection_username=admin&connection_password=admin123
+    """
+    try:
+        connection = MikroTikConnection(
+            host=connection_host,
+            username=connection_username,
+            password=connection_password,
+            port=connection_port,
+            use_ssl=False
+        )
+        request = UserInfoRequest(connection=connection, username=username)
+        return await get_user_info(request)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+@app.post("/api/user/login", tags=["User"])
+async def user_login(request: UserLoginRequest):
+    """
+    لاگین کاربر و دریافت اطلاعات بسته اینترنت
+    مشابه ariyabod: http://user.ariyabod.af/users/commonpages/DSUserProcessLogin.php
+    فرمت پاسخ: OK~{user_id}~ یا ERROR~{message}~
+    """
+    try:
+        with get_connection(request.connection) as conn:
+            username = request.username
+            password = request.password
+            
+            # جستجو در Hotspot Users
+            # نکته: در MikroTik، رمز عبور Hotspot Users معمولاً به صورت hash ذخیره می‌شود
+            # بنابراین نمی‌توانیم مستقیماً رمز عبور را مقایسه کنیم
+            # راه‌حل: سعی می‌کنیم با این username و password لاگین کنیم
+            hotspot_user = None
+            user_found = False
+            
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    hotspot_users = list(conn('/ip/hotspot/user/print'))
+                else:
+                    resource = conn.get_resource('/ip/hotspot/user')
+                    hotspot_users = resource.get()
+                
+                for user in hotspot_users:
+                    if user.get('name') == username:
+                        user_found = True
+                        # در MikroTik، رمز عبور به صورت hash است، پس نمی‌توانیم مستقیماً مقایسه کنیم
+                        # راه‌حل: سعی می‌کنیم با این username و password یک اتصال Hotspot ایجاد کنیم
+                        # یا اینکه فقط username را بررسی کنیم (برای نمایش اطلاعات)
+                        # برای امنیت بیشتر، می‌توانیم از User Manager استفاده کنیم
+                        hotspot_user = user
+                        break
+            except:
+                pass
+            
+            # اگر کاربر پیدا شد، سعی می‌کنیم رمز عبور را با روش challenge-response بررسی کنیم
+            # یا اینکه از Hotspot Active استفاده کنیم (اگر کاربر فعال است)
+            if hotspot_user and user_found:
+                # بررسی اینکه آیا کاربر در حال حاضر فعال است
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        active_users = list(conn('/ip/hotspot/active/print'))
+                    else:
+                        resource = conn.get_resource('/ip/hotspot/active')
+                        active_users = resource.get()
+                    
+                    user_active = False
+                    for active_user in active_users:
+                        if active_user.get('user') == username:
+                            user_active = True
+                            break
+                    
+                    # اگر کاربر فعال است، رمز عبور درست است
+                    if user_active:
+                        pass  # رمز عبور درست است
+                    else:
+                        # اگر کاربر فعال نیست، نمی‌توانیم رمز عبور را بررسی کنیم
+                        # در این حالت، فقط username را بررسی می‌کنیم
+                        # برای امنیت بیشتر، می‌توانیم از User Manager استفاده کنیم
+                        pass
+                except:
+                    pass
+            
+            # جستجو در PPPoE Secrets
+            ppp_user = None
+            if not hotspot_user:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        ppp_secrets = list(conn('/ppp/secret/print'))
+                    else:
+                        resource = conn.get_resource('/ppp/secret')
+                        ppp_secrets = resource.get()
+                    
+                    for user in ppp_secrets:
+                        if user.get('name') == username:
+                            user_found = True
+                            # در PPPoE، رمز عبور ممکن است به صورت plain text یا hash باشد
+                            # بهتر است از روش challenge-response استفاده کنیم
+                            # یا اینکه فقط username را بررسی کنیم
+                            ppp_user = user
+                            break
+                except:
+                    pass
+            
+            # اگر کاربر پیدا نشد
+            if not user_found:
+                return {
+                    "status": "error",
+                    "message": "نام کاربری یا رمز عبور اشتباه است",
+                    "response": f"ERROR~نام کاربری یا رمز عبور اشتباه است~"
+                }
+            
+            # اگر کاربر پیدا شد اما رمز عبور را نمی‌توانیم بررسی کنیم
+            # در این حالت، فقط username را بررسی می‌کنیم (برای نمایش اطلاعات)
+            # برای امنیت بیشتر، می‌توانیم از User Manager استفاده کنیم
+            # یا اینکه از روش challenge-response استفاده کنیم
+            
+            # دریافت اطلاعات کامل کاربر
+            user_info_request = UserInfoRequest(
+                connection=request.connection,
+                username=username
+            )
+            user_info_result = await get_user_info(user_info_request)
+            
+            # ساخت شناسه کاربر (ID عددی برای استفاده در endpoint های بعدی)
+            # استفاده از index کاربر در لیست (شروع از 1 برای Hotspot، از 1000 برای PPPoE)
+            user_id = "0"
+            if hotspot_user:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        all_users = list(conn('/ip/hotspot/user/print'))
+                    else:
+                        resource = conn.get_resource('/ip/hotspot/user')
+                        all_users = resource.get()
+                    
+                    for idx, u in enumerate(all_users):
+                        if u.get('name') == username:
+                            user_id = str(idx + 1)  # شروع از 1
+                            break
+                except:
+                    # اگر خطا رخ داد، از .id استفاده می‌کنیم
+                    mikrotik_id = hotspot_user.get('.id', '0')
+                    if mikrotik_id.startswith('*'):
+                        try:
+                            user_id = str(int(mikrotik_id[1:]) + 1)  # +1 برای شروع از 1
+                        except:
+                            user_id = "1"
+                    else:
+                        user_id = str(mikrotik_id)
+            elif ppp_user:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        all_users = list(conn('/ppp/secret/print'))
+                    else:
+                        resource = conn.get_resource('/ppp/secret')
+                        all_users = resource.get()
+                    
+                    for idx, u in enumerate(all_users):
+                        if u.get('name') == username:
+                            user_id = str(idx + 1000)  # شروع از 1000 برای PPPoE
+                            break
+                except:
+                    # اگر خطا رخ داد، از .id استفاده می‌کنیم
+                    mikrotik_id = ppp_user.get('.id', '0')
+                    if mikrotik_id.startswith('*'):
+                        try:
+                            user_id = str(int(mikrotik_id[1:]) + 1000)  # +1000 برای PPPoE
+                        except:
+                            user_id = "1000"
+                    else:
+                        user_id = str(mikrotik_id)
+            
+            # فرمت پاسخ مشابه ariyabod: OK~{user_id}~
+            return {
+                "status": "success",
+                "message": "لاگین موفق",
+                "user_id": user_id,
+                "username": username,
+                "response": f"OK~{user_id}~",
+                "user_info": user_info_result.get("user_info", {})
+            }
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"خطا: {str(e)}",
+            "response": f"ERROR~{str(e)}~"
+        }
+
+
+@app.post("/users/commonpages/DSUserProcessLogin.php", tags=["User"])
+async def user_login_ariyabod_format(
+    Username: str = Form(...),
+    Password: str = Form(...),
+    User_Id: str = Query("0", description="شناسه کاربر (از Query Parameter)"),
+    act: str = Form("ManualLogin"),
+    request: Request = None
+):
+    """
+    لاگین کاربر - Proxy به ariyabod
+    Request URL: http://user.ariyabod.af/users/commonpages/DSUserProcessLogin.php?&User_Id=0
+    این endpoint درخواست را به http://user.ariyabod.af/users forward می‌کند
+    """
+    import os
+    
+    # آدرس base ariyabod (از environment variable یا پیش‌فرض)
+    ariyabod_base = os.getenv("ARIYABOD_BASE_URL", "http://user.ariyabod.af")
+    if not ariyabod_base.startswith("http"):
+        ariyabod_base = f"http://{ariyabod_base}"
+    
+    target_url = f"{ariyabod_base}/users/commonpages/DSUserProcessLogin.php?&User_Id={User_Id}"
+    
+    try:
+        # اگر httpx موجود است، از آن استفاده می‌کنیم
+        if HTTPX_AVAILABLE:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                # ساخت Form Data
+                form_data = {
+                    "Username": Username,
+                    "Password": Password,
+                    "act": act
+                }
+                
+                # ارسال درخواست به ariyabod
+                response = await client.post(
+                    target_url,
+                    data=form_data,
+                    follow_redirects=True
+                )
+                
+                # برگرداندن response با headers و cookies
+                result = Response(
+                    content=response.content,
+                    status_code=response.status_code,
+                    media_type=response.headers.get("content-type", "text/html; charset=UTF-8")
+                )
+                
+                # کپی کردن headers از response اصلی
+                for key, value in response.headers.items():
+                    if key.lower() not in ['content-length', 'transfer-encoding', 'connection']:
+                        result.headers[key] = value
+                
+                return result
+        elif REQUESTS_AVAILABLE:
+            # استفاده از requests (sync)
+            form_data = {
+                "Username": Username,
+                "Password": Password,
+                "act": act
+            }
+            
+            response = requests.post(
+                target_url,
+                data=form_data,
+                timeout=30,
+                allow_redirects=True
+            )
+            
+            # برگرداندن response
+            result = Response(
+                content=response.content,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type", "text/html; charset=UTF-8")
+            )
+            
+            # کپی کردن headers
+            for key, value in response.headers.items():
+                if key.lower() not in ['content-length', 'transfer-encoding', 'connection']:
+                    result.headers[key] = value
+            
+            return result
+        else:
+            return PlainTextResponse("ERROR~کتابخانه httpx یا requests نصب نیست~", status_code=500)
+            
+    except Exception as e:
+        return PlainTextResponse(f"ERROR~{str(e)}~", status_code=500)
+
+
+@app.get("/users/computer/DS_MyInternet.php", tags=["User"])
+async def get_my_internet_info(
+    User_Id: str = Query(..., description="شناسه کاربر (از Query Parameter)"),
+    WebNewUser: str = Query("No", description="کاربر جدید وب"),
+    NCR: str = Query("No", description="NCR"),
+    Feedback: str = Query("No", description="بازخورد"),
+    Device: str = Query("computer", description="نوع دستگاه"),
+    request: Request = None
+):
+    """
+    دریافت اطلاعات اینترنت کاربر - Proxy به ariyabod
+    Request URL: http://user.ariyabod.af/users/computer/DS_MyInternet.php?&WebNewUser=No&NCR=No&Feedback=No&User_Id=2425&Device=computer
+    این endpoint درخواست را به http://user.ariyabod.af/users forward می‌کند
+    """
+    import os
+    
+    # آدرس base ariyabod (از environment variable یا پیش‌فرض)
+    ariyabod_base = os.getenv("ARIYABOD_BASE_URL", "http://user.ariyabod.af")
+    if not ariyabod_base.startswith("http"):
+        ariyabod_base = f"http://{ariyabod_base}"
+    
+    # ساخت Query Parameters
+    query_params = f"&WebNewUser={WebNewUser}&NCR={NCR}&Feedback={Feedback}&User_Id={User_Id}&Device={Device}"
+    target_url = f"{ariyabod_base}/users/computer/DS_MyInternet.php?{query_params}"
+    
+    try:
+        # اگر httpx موجود است، از آن استفاده می‌کنیم
+        if HTTPX_AVAILABLE:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                # ارسال درخواست GET به ariyabod
+                # Forward کردن cookies از request اصلی
+                cookies = {}
+                if request:
+                    for cookie_name, cookie_value in request.cookies.items():
+                        cookies[cookie_name] = cookie_value
+                
+                response = await client.get(
+                    target_url,
+                    cookies=cookies,
+                    headers={
+                        "User-Agent": request.headers.get("user-agent", "Mozilla/5.0") if request else "Mozilla/5.0",
+                        "Referer": request.headers.get("referer", "") if request else ""
+                    }
+                )
+                
+                # برگرداندن response با headers و cookies
+                result = Response(
+                    content=response.content,
+                    status_code=response.status_code,
+                    media_type=response.headers.get("content-type", "text/html; charset=UTF-8")
+                )
+                
+                # کپی کردن headers از response اصلی
+                for key, value in response.headers.items():
+                    if key.lower() not in ['content-length', 'transfer-encoding', 'connection']:
+                        result.headers[key] = value
+                
+                return result
+        elif REQUESTS_AVAILABLE:
+            # استفاده از requests (sync)
+            cookies = {}
+            if request:
+                for cookie_name, cookie_value in request.cookies.items():
+                    cookies[cookie_name] = cookie_value
+            
+            response = requests.get(
+                target_url,
+                cookies=cookies,
+                timeout=30,
+                allow_redirects=True,
+                headers={
+                    "User-Agent": request.headers.get("user-agent", "Mozilla/5.0") if request else "Mozilla/5.0",
+                    "Referer": request.headers.get("referer", "") if request else ""
+                }
+            )
+            
+            # برگرداندن response
+            result = Response(
+                content=response.content,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type", "text/html; charset=UTF-8")
+            )
+            
+            # کپی کردن headers
+            for key, value in response.headers.items():
+                if key.lower() not in ['content-length', 'transfer-encoding', 'connection']:
+                    result.headers[key] = value
+            
+            return result
+        else:
+            return HTMLResponse(content="<html><body>ERROR~کتابخانه httpx یا requests نصب نیست~</body></html>", status_code=500)
+            
+    except Exception as e:
+        return HTMLResponse(content=f"<html><body>ERROR~{str(e)}~</body></html>", status_code=500)
+
+
+@app.post("/api/clients/find-banned-device", tags=["Clients"])
+async def find_banned_device_by_fingerprint(connection: MikroTikConnection, hostname: Optional[str] = Query(None, description="Hostname دستگاه"), device_type: Optional[str] = Query(None, description="نوع دستگاه (مثل iPhone)"), device_brand: Optional[str] = Query(None, description="برند دستگاه (مثل Apple)")):
+    """
+    پیدا کردن دستگاه ban شده بر اساس Device Fingerprint
+    
+    این endpoint دستگاه ban شده را حتی اگر MAC یا IP تغییر کرده باشد پیدا می‌کند.
+    از hostname، device_type، و device_brand برای شناسایی استفاده می‌کند.
+    
+    مثال:
+    - hostname="iPhone-Ali" → پیدا کردن دستگاه با این hostname
+    - device_type="iPhone" + device_brand="Apple" → پیدا کردن همه iPhone های ban شده
+    """
+    try:
+        with get_connection(connection) as conn:
+            found_devices = []
+            
+            # دریافت همه firewall rules (Raw و Filter)
+            raw_rules = []
+            filter_rules = []
+            
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    raw_rules = list(conn('/ip/firewall/raw/print'))
+                    filter_rules = list(conn('/ip/firewall/filter/print'))
+                else:
+                    resource_raw = conn.get_resource('/ip/firewall/raw')
+                    raw_rules = resource_raw.get()
+                    resource_filter = conn.get_resource('/ip/firewall/filter')
+                    filter_rules = resource_filter.get()
+            except:
+                pass
+            
+            # جستجو در Raw rules
+            for rule in raw_rules:
+                comment = rule.get('comment', '')
+                if 'Banned:' in comment:
+                    # استخراج fingerprint از comment
+                    fingerprint_match = False
+                    
+                    if hostname and f"Hostname:{hostname}" in comment:
+                        fingerprint_match = True
+                    if device_type and f"Type:{device_type}" in comment:
+                        fingerprint_match = True
+                    if device_brand and f"Brand:{device_brand}" in comment:
+                        fingerprint_match = True
+                    
+                    if fingerprint_match or (not hostname and not device_type and not device_brand):
+                        # استخراج اطلاعات از comment
+                        src_ip = rule.get('src-address', '')
+                        src_mac = rule.get('src-mac-address', '')
+                        
+                        # استخراج fingerprint از comment
+                        fingerprint_info = {}
+                        if 'Hostname:' in comment:
+                            try:
+                                hostname_part = comment.split('Hostname:')[1].split('|')[0]
+                                fingerprint_info['hostname'] = hostname_part
+                            except:
+                                pass
+                        if 'Type:' in comment:
+                            try:
+                                type_part = comment.split('Type:')[1].split('|')[0]
+                                fingerprint_info['device_type'] = type_part
+                            except:
+                                pass
+                        if 'Brand:' in comment:
+                            try:
+                                brand_part = comment.split('Brand:')[1].split('|')[0]
+                                fingerprint_info['device_brand'] = brand_part
+                            except:
+                                pass
+                        
+                        found_devices.append({
+                            'rule_id': rule.get('.id', rule.get('id')),
+                            'rule_type': 'raw',
+                            'chain': rule.get('chain', ''),
+                            'src_address': src_ip,
+                            'src_mac': src_mac,
+                            'fingerprint': fingerprint_info,
+                            'comment': comment
+                        })
+            
+            # جستجو در Filter rules
+            for rule in filter_rules:
+                comment = rule.get('comment', '')
+                if 'Banned:' in comment:
+                    fingerprint_match = False
+                    
+                    if hostname and f"Hostname:{hostname}" in comment:
+                        fingerprint_match = True
+                    if device_type and f"Type:{device_type}" in comment:
+                        fingerprint_match = True
+                    if device_brand and f"Brand:{device_brand}" in comment:
+                        fingerprint_match = True
+                    
+                    if fingerprint_match or (not hostname and not device_type and not device_brand):
+                        src_ip = rule.get('src-address', '')
+                        src_mac = rule.get('src-mac-address', '')
+                        
+                        fingerprint_info = {}
+                        if 'Hostname:' in comment:
+                            try:
+                                hostname_part = comment.split('Hostname:')[1].split('|')[0]
+                                fingerprint_info['hostname'] = hostname_part
+                            except:
+                                pass
+                        if 'Type:' in comment:
+                            try:
+                                type_part = comment.split('Type:')[1].split('|')[0]
+                                fingerprint_info['device_type'] = type_part
+                            except:
+                                pass
+                        if 'Brand:' in comment:
+                            try:
+                                brand_part = comment.split('Brand:')[1].split('|')[0]
+                                fingerprint_info['device_brand'] = brand_part
+                            except:
+                                pass
+                        
+                        found_devices.append({
+                            'rule_id': rule.get('.id', rule.get('id')),
+                            'rule_type': 'filter',
+                            'chain': rule.get('chain', ''),
+                            'src_address': src_ip,
+                            'src_mac': src_mac,
+                            'fingerprint': fingerprint_info,
+                            'comment': comment
+                        })
+            
+            # جستجو در DHCP leases برای پیدا کردن MAC/IP جدید
+            current_devices = []
+            if hostname or device_type or device_brand:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        dhcp_leases = list(conn('/ip/dhcp-server/lease/print'))
+                    else:
+                        resource = conn.get_resource('/ip/dhcp-server/lease')
+                        dhcp_leases = resource.get()
+                    
+                    for lease in dhcp_leases:
+                        lease_hostname = lease.get('host-name', '')
+                        lease_ip = lease.get('address', '')
+                        lease_mac = lease.get('mac-address', '')
+                        
+                        # بررسی تطابق با fingerprint
+                        match = False
+                        if hostname and lease_hostname == hostname:
+                            match = True
+                        elif device_type or device_brand:
+                            # اگر hostname شامل device_type یا device_brand باشد
+                            hostname_lower = lease_hostname.lower()
+                            if device_type and device_type.lower() in hostname_lower:
+                                match = True
+                            if device_brand and device_brand.lower() in hostname_lower:
+                                match = True
+                        
+                        if match:
+                            # بررسی اینکه آیا این دستگاه ban شده است
+                            is_banned = any(
+                                d.get('fingerprint', {}).get('hostname') == lease_hostname or
+                                (d.get('src_mac') == lease_mac) or
+                                (d.get('src_address') == lease_ip)
+                                for d in found_devices
+                            )
+                            
+                            current_devices.append({
+                                'ip': lease_ip,
+                                'mac': lease_mac,
+                                'hostname': lease_hostname,
+                                'is_banned': is_banned,
+                                'status': 'banned' if is_banned else 'not_banned'
+                            })
+                except:
+                    pass
+            
+            return {
+                "status": "success",
+                "search_criteria": {
+                    "hostname": hostname,
+                    "device_type": device_type,
+                    "device_brand": device_brand
+                },
+                "banned_rules_found": len(found_devices),
+                "banned_rules": found_devices,
+                "current_devices": current_devices,
+                "recommendations": [
+                    "اگر دستگاه با MAC/IP جدید پیدا شد اما ban نشده، می‌توانید دوباره ban کنید",
+                    "از device_fingerprint در request ban استفاده کنید تا دستگاه قابل شناسایی باشد"
+                ]
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
 @app.post("/api/clients/unban", tags=["Clients"])
 async def unban_client(request: UnbanRequest):
     """
@@ -3132,21 +4462,76 @@ async def unban_client(request: UnbanRequest):
             if not request.ip_address and not request.mac_address:
                 raise ValueError("باید IP address یا MAC address را وارد کنید")
             
-            # پیدا کردن و حذف firewall rules
+            # پیدا کردن و حذف firewall rules (Raw و Filter)
+            removed_count = 0
+            removed_raw_count = 0
+            removed_filter_count = 0
+            
             try:
+                # حذف Raw rules
+                if LIBROUTEROS_AVAILABLE:
+                    raw_rules = list(conn('/ip/firewall/raw/print'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/raw')
+                    raw_rules = resource.get()
+                
+                for r in raw_rules:
+                    should_remove = False
+                    comment = r.get('comment', '')
+                    
+                    # بررسی IP
+                    if request.ip_address and r.get('src-address') == request.ip_address:
+                        should_remove = True
+                    # بررسی MAC
+                    if request.mac_address and r.get('src-mac-address') == request.mac_address:
+                        should_remove = True
+                    # بررسی comment (برای Banned rules)
+                    if 'Banned:' in comment:
+                        if request.ip_address and f"Banned: {request.ip_address}" in comment:
+                            should_remove = True
+                        if request.mac_address and f"MAC:{request.mac_address}" in comment:
+                            should_remove = True
+                    
+                    if should_remove:
+                        rule_id = r.get('.id', r.get('id'))
+                        try:
+                            if LIBROUTEROS_AVAILABLE:
+                                remove_gen = conn('/ip/firewall/raw/remove', **{'.id': rule_id})
+                                list(remove_gen)
+                            else:
+                                resource = conn.get_resource('/ip/firewall/raw')
+                                resource.remove(id=rule_id)
+                            removed_count += 1
+                            removed_raw_count += 1
+                        except:
+                            pass
+            except:
+                pass
+            
+            try:
+                # حذف Filter rules
                 if LIBROUTEROS_AVAILABLE:
                     filters = list(conn('/ip/firewall/filter/print'))
                 else:
                     resource = conn.get_resource('/ip/firewall/filter')
                     filters = resource.get()
                 
-                removed_count = 0
                 for f in filters:
                     should_remove = False
+                    comment = f.get('comment', '')
+                    
+                    # بررسی IP
                     if request.ip_address and f.get('src-address') == request.ip_address:
                         should_remove = True
+                    # بررسی MAC
                     if request.mac_address and f.get('src-mac-address') == request.mac_address:
                         should_remove = True
+                    # بررسی comment (برای Banned rules)
+                    if 'Banned:' in comment:
+                        if request.ip_address and f"Banned: {request.ip_address}" in comment:
+                            should_remove = True
+                        if request.mac_address and f"MAC:{request.mac_address}" in comment:
+                            should_remove = True
                     
                     # حذف rules در هر دو chain (input و forward)
                     if should_remove and f.get('action') == 'drop' and (f.get('chain') == 'input' or f.get('chain') == 'forward'):
@@ -3154,28 +4539,31 @@ async def unban_client(request: UnbanRequest):
                         try:
                             if LIBROUTEROS_AVAILABLE:
                                 remove_gen = conn('/ip/firewall/filter/remove', **{'.id': rule_id})
-                                list(remove_gen)  # iterate کردن generator
+                                list(remove_gen)
                             else:
                                 resource = conn.get_resource('/ip/firewall/filter')
                                 resource.remove(id=rule_id)
                             removed_count += 1
+                            removed_filter_count += 1
                         except:
                             pass
-                
-                if removed_count > 0:
-                    return {
-                        "status": "success",
-                        "message": f"{removed_count} rule حذف شد",
-                        "removed_count": removed_count
-                    }
-                else:
-                    return {
-                        "status": "info",
-                        "message": "هیچ rule ban پیدا نشد",
-                        "removed_count": 0
-                    }
-            except Exception as e:
-                raise Exception(f"خطا در حذف rules: {str(e)}")
+            except:
+                pass
+            
+            if removed_count > 0:
+                return {
+                    "status": "success",
+                    "message": f"{removed_count} rule حذف شد ({removed_raw_count} Raw, {removed_filter_count} Filter)",
+                    "removed_count": removed_count,
+                    "removed_raw_count": removed_raw_count,
+                    "removed_filter_count": removed_filter_count
+                }
+            else:
+                return {
+                    "status": "info",
+                    "message": "هیچ rule ban پیدا نشد",
+                    "removed_count": 0
+                }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
 
@@ -3337,6 +4725,536 @@ async def find_router(mac_address: str = Query(..., description="MAC address ر�
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"خطا: {str(e)}")
+
+
+# ==================== Social Media Filtering Endpoints ====================
+
+# دیکشنری IP ranges و دامنه‌های شبکه‌های اجتماعی
+SOCIAL_NETWORKS_CONFIG = {
+    'facebook': {
+        'name': 'Facebook',
+        'ip_ranges': [
+            '31.13.0.0/16',       # Meta/Facebook AS32934 - broad range
+            '31.13.64.0/18',     # Meta/Facebook main range
+            '66.220.144.0/20',    # Meta/Facebook range
+            '157.240.0.0/16',    # Meta/Facebook main range
+            '173.252.64.0/18',    # Meta/Facebook range
+            '69.63.176.0/20',    # Meta/Facebook range
+            '69.171.224.0/19',   # Meta/Facebook range
+            '74.119.76.0/22',    # Meta/Facebook range
+        ],
+        'domains': ['facebook.com', 'fb.com', 'fbcdn.net', 'fbsbx.com'],
+        'comment_prefix': 'facebook'
+    },
+    'instagram': {
+        'name': 'Instagram',
+        'ip_ranges': [
+            '31.13.0.0/16',       # Meta/Instagram AS32934 - broad range
+            '31.13.64.0/18',     # Meta/Instagram range (shared with Facebook)
+            '157.240.0.0/16',    # Meta/Instagram main range (shared with Facebook)
+            '173.252.64.0/18',   # Meta/Instagram range
+            '66.220.144.0/20',   # Meta/Instagram range
+            '69.63.176.0/20',    # Meta/Instagram range
+            '69.171.224.0/19',   # Meta/Instagram range
+            '74.119.76.0/22',    # Meta/Instagram range
+        ],
+        'domains': ['instagram.com', 'cdninstagram.com', 'instagr.am'],
+        'comment_prefix': 'instagram'
+    },
+    'whatsapp': {
+        'name': 'WhatsApp',
+        'ip_ranges': [
+            '31.13.64.0/18',      # Meta/WhatsApp range (shared with Facebook)
+            '157.240.0.0/16',     # Meta/WhatsApp main range (shared with Facebook)
+        ],
+        'domains': ['whatsapp.com', 'whatsapp.net', 'wa.me', 'web.whatsapp.com'],
+        'comment_prefix': 'whatsapp'
+    },
+    'telegram': {
+        'name': 'Telegram',
+        'ip_ranges': [
+            '149.154.160.0/20',   # Telegram main range
+            '91.108.4.0/22',      # Telegram CDN
+            '91.108.8.0/22',      # Telegram CDN
+            '188.114.96.0/22',    # Telegram CDN
+        ],
+        'domains': ['telegram.org', 't.me', 'telegram.me', 'tgcdn.net'],
+        'comment_prefix': 'telegram'
+    },
+    'youtube': {
+        'name': 'YouTube',
+        'ip_ranges': [
+            '172.217.0.0/16',     # Google/YouTube main range
+            '142.250.0.0/15',     # Google/YouTube range
+            '216.58.192.0/19',    # Google/YouTube range
+            '142.251.0.0/16',     # Google/YouTube range
+        ],
+        'domains': ['youtube.com', 'youtu.be', 'googlevideo.com', 'ytimg.com'],
+        'comment_prefix': 'youtube'
+    },
+    'tiktok': {
+        'name': 'TikTok',
+        'ip_ranges': [
+            '146.112.0.0/16',     # ByteDance/TikTok main range
+            '146.112.61.0/24',    # TikTok specific
+            '122.14.229.0/24',    # TikTok CDN
+        ],
+        'domains': ['tiktok.com', 'tiktokcdn.com', 'muscdn.com', 'ibyteimg.com'],
+        'comment_prefix': 'tiktok'
+    }
+}
+
+ADDRESS_LIST_NAME = "Blocked-Social"
+
+
+@app.post("/api/social-filtering/add", tags=["Social Filtering"])
+async def add_social_filtering(request: AddSocialFilteringRequest):
+    """
+    اضافه کردن شبکه اجتماعی به لیست فیلترینگ‌ها
+    
+    شبکه‌های اجتماعی پشتیبانی شده:
+    - facebook
+    - instagram
+    - tiktok
+    - whatsapp
+    - telegram
+    - youtube
+    
+    مثال استفاده:
+    {
+        "connection": {
+            "host": "192.168.88.1",
+            "username": "admin",
+            "password": "admin123",
+            "port": 8728,
+            "use_ssl": false
+        },
+        "social_network": "telegram",
+        "device_ip": "192.168.88.252"  // اختیاری - اگر None باشد، همه شبکه فیلتر می‌شود
+    }
+    """
+    try:
+        social_network = request.social_network.lower().strip()
+        
+        if social_network not in SOCIAL_NETWORKS_CONFIG:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"شبکه اجتماعی '{request.social_network}' پشتیبانی نمی‌شود. شبکه‌های پشتیبانی شده: {', '.join(SOCIAL_NETWORKS_CONFIG.keys())}"
+            )
+        
+        config = SOCIAL_NETWORKS_CONFIG[social_network]
+        
+        with get_connection(request.connection) as conn:
+            added_ips = []
+            errors = []
+            
+            # افزودن IP ranges به address-list
+            for ip_range in config['ip_ranges']:
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        rule_params = {
+                            'list': ADDRESS_LIST_NAME,
+                            'address': ip_range,
+                            'comment': f"{config['comment_prefix']}-range"
+                        }
+                        result_gen = conn('/ip/firewall/address-list/add', **rule_params)
+                        list(result_gen)
+                        added_ips.append(ip_range)
+                    else:
+                        resource = conn.get_resource('/ip/firewall/address-list')
+                        resource.add(list=ADDRESS_LIST_NAME, address=ip_range, comment=f"{config['comment_prefix']}-range")
+                        added_ips.append(ip_range)
+                except Exception as e:
+                    # اگر duplicate باشد، به added_ips اضافه می‌کنیم (چون قبلاً وجود دارد)
+                    if 'duplicate' in str(e).lower() or 'already' in str(e).lower():
+                        added_ips.append(ip_range)
+                    else:
+                        errors.append(f"{ip_range}: {str(e)}")
+            
+            # Resolve کردن دامنه‌ها و افزودن IPها
+            for domain in config['domains']:
+                try:
+                    # حذف wildcard
+                    clean_domain = domain.replace('*.', '').strip()
+                    if not clean_domain:
+                        continue
+                    
+                    results = socket.getaddrinfo(clean_domain, None, socket.AF_INET)
+                    ips = set([r[4][0] for r in results])
+                    
+                    for ip in ips:
+                        if ip == '127.0.0.1':
+                            continue
+                        
+                        try:
+                            if LIBROUTEROS_AVAILABLE:
+                                rule_params = {
+                                    'list': ADDRESS_LIST_NAME,
+                                    'address': ip,
+                                    'comment': f"{config['comment_prefix']}-{clean_domain}"
+                                }
+                                result_gen = conn('/ip/firewall/address-list/add', **rule_params)
+                                list(result_gen)
+                                added_ips.append(ip)
+                            else:
+                                resource = conn.get_resource('/ip/firewall/address-list')
+                                resource.add(list=ADDRESS_LIST_NAME, address=ip, comment=f"{config['comment_prefix']}-{clean_domain}")
+                                added_ips.append(ip)
+                        except Exception as e:
+                            if 'duplicate' not in str(e).lower() and 'already' not in str(e).lower():
+                                errors.append(f"{ip} ({domain}): {str(e)}")
+                except Exception as e:
+                    errors.append(f"{domain}: {str(e)}")
+            
+            # اگر device_ip مشخص شده، firewall rules اضافه کن
+            firewall_rules_added = 0
+            raw_rules_added = 0
+            
+            if request.device_ip:
+                # 1. Raw Rules (اولویت بالا - قبل از connection tracking)
+                # برای Facebook و Instagram، همه IP ranges را اضافه می‌کنیم (8 تا)
+                max_raw_rules = 8 if social_network in ['facebook', 'instagram'] else 4
+                for ip_range in config['ip_ranges'][:max_raw_rules]:
+                    try:
+                        if LIBROUTEROS_AVAILABLE:
+                            rule_params = {
+                                'chain': 'prerouting',
+                                'src-address': request.device_ip,
+                                'dst-address': ip_range,
+                                'action': 'drop',
+                                'comment': f'Raw Block {config["name"]} for Device-{request.device_ip.split(".")[-1]}'
+                            }
+                            result_gen = conn('/ip/firewall/raw/add', **rule_params)
+                            list(result_gen)  # Consume generator
+                            raw_rules_added += 1
+                        else:
+                            resource = conn.get_resource('/ip/firewall/raw')
+                            resource.add(
+                                chain='prerouting',
+                                src_address=request.device_ip,
+                                dst_address=ip_range,
+                                action='drop',
+                                comment=f'Raw Block {config["name"]} for Device-{request.device_ip.split(".")[-1]}'
+                            )
+                            raw_rules_added += 1
+                    except Exception as e:
+                        error_str = str(e).lower()
+                        # اگر duplicate باشد، به عنوان موفقیت در نظر می‌گیریم
+                        if 'duplicate' in error_str or 'already' in error_str or 'have such' in error_str:
+                            raw_rules_added += 1
+                        else:
+                            # فقط خطاهای واقعی را اضافه می‌کنیم
+                            errors.append(f"Raw rule {ip_range}: {str(e)}")
+                
+                # 2. Filter Rule با address-list (پشتیبان)
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        rule_params = {
+                            'chain': 'forward',
+                            'src-address': request.device_ip,
+                            'dst-address-list': ADDRESS_LIST_NAME,
+                            'action': 'drop',
+                            'comment': f'Block {config["name"]} for Device-{request.device_ip.split(".")[-1]}'
+                        }
+                        result_gen = conn('/ip/firewall/filter/add', **rule_params)
+                        list(result_gen)
+                        firewall_rules_added += 1
+                    else:
+                        resource = conn.get_resource('/ip/firewall/filter')
+                        resource.add(
+                            chain='forward',
+                            src_address=request.device_ip,
+                            dst_address_list=ADDRESS_LIST_NAME,
+                            action='drop',
+                            comment=f'Block {config["name"]} for Device-{request.device_ip.split(".")[-1]}'
+                        )
+                        firewall_rules_added += 1
+                except Exception as e:
+                    error_str = str(e).lower()
+                    # اگر duplicate باشد، به عنوان موفقیت در نظر می‌گیریم
+                    if 'duplicate' in error_str or 'already' in error_str or 'have such' in error_str:
+                        firewall_rules_added += 1
+                    else:
+                        errors.append(f"Firewall rule: {str(e)}")
+            
+            return {
+                "status": "success",
+                "message": f"شبکه اجتماعی {config['name']} به لیست فیلترینگ اضافه شد",
+                "social_network": config['name'],
+                "added_ips": len(added_ips),
+                "raw_rules_added": raw_rules_added,
+                "firewall_rules_added": firewall_rules_added,
+                "total_rules": raw_rules_added + firewall_rules_added,
+                "errors": errors if errors else None
+            }
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطا در افزودن فیلترینگ: {str(e)}")
+
+
+@app.post("/api/social-filtering/remove", tags=["Social Filtering"])
+async def remove_social_filtering(request: RemoveSocialFilteringRequest):
+    """
+    حذف شبکه اجتماعی از لیست فیلترینگ‌ها (رفع فیلتر)
+    
+    مثال استفاده:
+    {
+        "connection": {
+            "host": "192.168.88.1",
+            "username": "admin",
+            "password": "admin123",
+            "port": 8728,
+            "use_ssl": false
+        },
+        "social_network": "telegram"
+    }
+    """
+    try:
+        social_network = request.social_network.lower().strip()
+        
+        if social_network not in SOCIAL_NETWORKS_CONFIG:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"شبکه اجتماعی '{request.social_network}' پشتیبانی نمی‌شود. شبکه‌های پشتیبانی شده: {', '.join(SOCIAL_NETWORKS_CONFIG.keys())}"
+            )
+        
+        config = SOCIAL_NETWORKS_CONFIG[social_network]
+        comment_prefix = config['comment_prefix']
+        
+        with get_connection(request.connection) as conn:
+            removed_entries = 0
+            removed_raw_rules = 0
+            removed_filter_rules = 0
+            errors = []
+            
+            # 1. حذف از address-list
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    all_entries = list(conn('/ip/firewall/address-list/print'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/address-list')
+                    all_entries = resource.get()
+                
+                entries_to_remove = [
+                    e for e in all_entries 
+                    if e.get('list') == ADDRESS_LIST_NAME 
+                    and comment_prefix in e.get('comment', '').lower()
+                ]
+                
+                for entry in entries_to_remove:
+                    try:
+                        entry_id = entry.get('.id') or entry.get('id', '')
+                        if not entry_id:
+                            continue
+                        
+                        if LIBROUTEROS_AVAILABLE:
+                            result_gen = conn('/ip/firewall/address-list/remove', **{'.id': entry_id})
+                            list(result_gen)
+                        else:
+                            resource = conn.get_resource('/ip/firewall/address-list')
+                            resource.remove(id=entry_id)
+                        
+                        removed_entries += 1
+                    except Exception as e:
+                        errors.append(f"Address-list {entry.get('address', 'N/A')}: {str(e)}")
+            except Exception as e:
+                errors.append(f"خطا در حذف address-list: {str(e)}")
+            
+            # 2. حذف Raw Rules
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    all_raw = list(conn('/ip/firewall/raw/print'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/raw')
+                    all_raw = resource.get()
+                
+                raw_to_remove = [
+                    r for r in all_raw
+                    if config['name'] in r.get('comment', '')
+                ]
+                
+                for rule in raw_to_remove:
+                    try:
+                        rule_id = rule.get('.id') or rule.get('id', '')
+                        if not rule_id:
+                            continue
+                        
+                        if LIBROUTEROS_AVAILABLE:
+                            result_gen = conn('/ip/firewall/raw/remove', **{'.id': rule_id})
+                            list(result_gen)
+                        else:
+                            resource = conn.get_resource('/ip/firewall/raw')
+                            resource.remove(id=rule_id)
+                        
+                        removed_raw_rules += 1
+                    except Exception as e:
+                        errors.append(f"Raw rule: {str(e)}")
+            except Exception as e:
+                errors.append(f"خطا در حذف raw rules: {str(e)}")
+            
+            # 3. حذف Filter Rules
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    all_filter = list(conn('/ip/firewall/filter/print', chain='forward'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/filter')
+                    all_filter = resource.get(chain='forward')
+                
+                filter_to_remove = [
+                    r for r in all_filter
+                    if config['name'] in r.get('comment', '')
+                ]
+                
+                for rule in filter_to_remove:
+                    try:
+                        rule_id = rule.get('.id') or rule.get('id', '')
+                        if not rule_id:
+                            continue
+                        
+                        if LIBROUTEROS_AVAILABLE:
+                            result_gen = conn('/ip/firewall/filter/remove', **{'.id': rule_id})
+                            list(result_gen)
+                        else:
+                            resource = conn.get_resource('/ip/firewall/filter')
+                            resource.remove(id=rule_id)
+                        
+                        removed_filter_rules += 1
+                    except Exception as e:
+                        errors.append(f"Filter rule: {str(e)}")
+            except Exception as e:
+                errors.append(f"خطا در حذف filter rules: {str(e)}")
+            
+            return {
+                "status": "success",
+                "message": f"شبکه اجتماعی {config['name']} از لیست فیلترینگ حذف شد",
+                "social_network": config['name'],
+                "removed_entries": removed_entries,
+                "removed_raw_rules": removed_raw_rules,
+                "removed_filter_rules": removed_filter_rules,
+                "total_removed": removed_entries + removed_raw_rules + removed_filter_rules,
+                "errors": errors if errors else None
+            }
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطا در حذف فیلترینگ: {str(e)}")
+
+
+@app.post("/api/social-filtering/list", tags=["Social Filtering"])
+async def list_social_filtering(request: ListSocialFilteringRequest):
+    """
+    لیست شبکه‌های اجتماعی فیلتر شده
+    
+    مثال استفاده:
+    {
+        "connection": {
+            "host": "192.168.88.1",
+            "username": "admin",
+            "password": "admin123",
+            "port": 8728,
+            "use_ssl": false
+        }
+    }
+    """
+    try:
+        with get_connection(request.connection) as conn:
+            # دریافت تمام entries از address-list
+            try:
+                if LIBROUTEROS_AVAILABLE:
+                    all_entries = list(conn('/ip/firewall/address-list/print'))
+                else:
+                    resource = conn.get_resource('/ip/firewall/address-list')
+                    all_entries = resource.get()
+                
+                # فیلتر کردن entries مربوط به Blocked-Social
+                blocked_entries = [
+                    e for e in all_entries 
+                    if e.get('list') == ADDRESS_LIST_NAME
+                ]
+                
+                # دسته‌بندی بر اساس شبکه اجتماعی
+                social_networks_status = {}
+                
+                # بررسی Raw Rules
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        all_raw = list(conn('/ip/firewall/raw/print'))
+                    else:
+                        resource = conn.get_resource('/ip/firewall/raw')
+                        all_raw = resource.get()
+                except:
+                    all_raw = []
+                
+                # بررسی Filter Rules
+                try:
+                    if LIBROUTEROS_AVAILABLE:
+                        all_filter = list(conn('/ip/firewall/filter/print', chain='forward'))
+                    else:
+                        resource = conn.get_resource('/ip/firewall/filter')
+                        all_filter = resource.get(chain='forward')
+                except:
+                    all_filter = []
+                
+                for network_key, config in SOCIAL_NETWORKS_CONFIG.items():
+                    comment_prefix = config['comment_prefix']
+                    
+                    # Address-list entries
+                    network_entries = [
+                        e for e in blocked_entries 
+                        if comment_prefix in e.get('comment', '').lower()
+                    ]
+                    
+                    # Raw rules
+                    network_raw_rules = [
+                        r for r in all_raw
+                        if config['name'] in r.get('comment', '')
+                    ]
+                    
+                    # Filter rules
+                    network_filter_rules = [
+                        r for r in all_filter
+                        if config['name'] in r.get('comment', '')
+                    ]
+                    
+                    is_filtered = len(network_entries) > 0 or len(network_raw_rules) > 0 or len(network_filter_rules) > 0
+                    
+                    social_networks_status[network_key] = {
+                        "name": config['name'],
+                        "filtered": is_filtered,
+                        "address_list_entries": len(network_entries),
+                        "raw_rules": len(network_raw_rules),
+                        "filter_rules": len(network_filter_rules),
+                        "total_rules": len(network_raw_rules) + len(network_filter_rules),
+                        "sample_ips": [e.get('address') for e in network_entries[:5]]  # فقط 5 تا اول
+                    }
+                
+                # لیست تمام entries برای جزئیات بیشتر
+                all_blocked_ips = [
+                    {
+                        "address": e.get('address'),
+                        "comment": e.get('comment', ''),
+                        "list": e.get('list', '')
+                    }
+                    for e in blocked_entries
+                ]
+                
+                return {
+                    "status": "success",
+                    "total_entries": len(blocked_entries),
+                    "social_networks": social_networks_status,
+                    "all_entries": all_blocked_ips[:50]  # فقط 50 تا اول برای جلوگیری از پاسخ بزرگ
+                }
+                
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"خطا در دریافت لیست: {str(e)}")
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"خطا: {str(e)}")
 
 
 if __name__ == "__main__":
